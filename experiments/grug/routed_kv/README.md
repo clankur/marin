@@ -4,6 +4,12 @@ A copy of [`base`](../base/) whose attention routes each query to a few blocks o
 router sends a token to a few experts. The goal is attention whose KV read per query is a fixed budget instead of the
 whole context.
 
+The design follows MoBA, Mixture of Block Attention ([Lu et al., 2025](https://arxiv.org/abs/2502.13189)):
+parameter-free top-k gating over KV blocks by mean key, with the query's own block always attended. It differs from
+MoBA in three ways. The query heads of a GQA group share one block selection instead of selecting per head. Every layer
+is routed, with no full-attention layers mixed in. And the routed attention is masked dense math rather than a
+block-sparse FlashAttention kernel.
+
 ## Mechanism
 
 The key sequence is cut into blocks of `kv_block_size` tokens. For a query, a block's router score is `q · mean(k)`
