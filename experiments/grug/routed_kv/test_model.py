@@ -39,7 +39,7 @@ def test_enough_blocks_is_dense_causal_attention():
     q, k, v = _qkv()
     segment_ids = jnp.array([[0] * 6 + [1] * 10, [0] * 11 + [1] * 5], dtype=jnp.int32)
     for mask in (AttentionMask.causal(), AttentionMask.causal().with_segment_ids(segment_ids)):
-        # 5 blocks of 4 cover the 16 keys with one to spare, and the trailing block is partial.
+        # Blocks of 3 leave a partial trailing block of one key; a single block of 16 is the whole sequence.
         for block_size, top_k in ((4, 4), (3, 6), (16, 1)):
             routed = routed_kv_attention(q, k, v, mask, block_size=block_size, top_k=top_k)
             dense = reference_attention(q, k, v, mask, logits_dtype=jnp.float32)
