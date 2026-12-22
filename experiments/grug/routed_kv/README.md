@@ -30,15 +30,6 @@ attention in both FLOPs and memory. The sparsity is only in the math. Saving com
 kernel that takes the per-query block indices. Splash attention's masks are static, so it does not apply as is. The
 default block size of 128 matches Splash's block size so that such a kernel can tile the same way.
 
-## Prior attempt
-
-This replaces an earlier line of experiments in seqax that routed individual keys to learned partitions with a
-sigmoid query gate and a softmax key router. Those runs never beat dense ALiBi attention. The router was trained only
-by an auxiliary recall loss that collapse minimizes, the routing masks were off during training and on at eval, the
-masked probabilities were not renormalized, and centroid routing could not use RoPE. The design above removes each of
-these: no auxiliary loss, the same hard routing in training and evaluation, a softmax over the selected keys, and
-pairwise scores that work with RoPE.
-
 ## Launch
 
 ```bash
