@@ -78,6 +78,12 @@ goes stale on the next commit.
 - Diff: https://marin-community.github.io/marin/grug-diffs/pr-9287/fast_track/index.html
 - Issue: https://github.com/marin-community/marin/pull/9287
 
+### grug-nsa
+- Path: `experiments/grug/nsa/`
+- Origin: base
+- Status: active
+- Purpose: Native Sparse Attention; gated compression, top-n block selection scored by the compression branch's attention, and sliding-window branches, with independent or shared branch K/V. Masked dense math, no sparse kernel.
+
 ### grugformer-vs-hackable-125m
 - Path: `experiments/speedrun/grugformer_vs_hackable_125m/grugformer_vs_hackable_125m.py`
 - Introduced: 5efe76834

@@ -1,0 +1,253 @@
+# Copyright The Marin Authors
+# SPDX-License-Identifier: Apache-2.0
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+from levanter.grug.attention import AttentionMask, RotaryConfig, reference_attention
+from levanter.grug.sharding import compact_grug_mesh
+
+from experiments.grug.nsa.model import (
+    CausalSelfAttention,
+    GrugModelConfig,
+    Transformer,
+    compress_kv,
+    nsa_attention,
+    nsa_block_selection,
+)
+
+BATCH = 2
+SEQ_LEN = 32
+NUM_Q_HEADS = 4
+NUM_KV_HEADS = 2
+HEAD_DIM = 8
+# Overlapping compression blocks (stride half the block), as in the paper, and selection blocks of 8.
+SIZES = dict(compress_block=8, compress_stride=4, select_block=8, select_top_n=3, select_local_blocks=1, window=6)
+
+
+def _inputs(seed: int = 0) -> dict[str, jax.Array]:
+    keys = jax.random.split(jax.random.key(seed), 12)
+    q = jax.random.normal(keys[0], (BATCH, SEQ_LEN, NUM_Q_HEADS, HEAD_DIM))
+    kv = [jax.random.normal(k, (BATCH, SEQ_LEN, NUM_KV_HEADS, HEAD_DIM)) for k in keys[1:7]]
+    block = SIZES["compress_block"]
+    return dict(
+        q=q,
+        k_cmp_raw=kv[0],
+        v_cmp_raw=kv[1],
+        k_slc=kv[2],
+        v_slc=kv[3],
+        k_win=kv[4],
+        v_win=kv[5],
+        # A compression map away from its mean-pooling init, so every position in a block matters.
+        pool_k=jax.random.normal(keys[7], (block, NUM_KV_HEADS, HEAD_DIM)),
+        pool_v=jax.random.normal(keys[8], (block, NUM_KV_HEADS, HEAD_DIM)),
+        proj_k=jax.random.normal(keys[9], (NUM_KV_HEADS, HEAD_DIM, HEAD_DIM)),
+        proj_v=jax.random.normal(keys[10], (NUM_KV_HEADS, HEAD_DIM, HEAD_DIM)),
+        gates=jax.random.uniform(keys[11], (BATCH, SEQ_LEN, NUM_Q_HEADS, 3)),
+    )
+
+
+def _compressed(x: dict[str, jax.Array]) -> tuple[jax.Array, jax.Array]:
+    return compress_kv(
+        x["k_cmp_raw"],
+        x["v_cmp_raw"],
+        x["pool_k"],
+        x["pool_v"],
+        x["proj_k"],
+        x["proj_v"],
+        compress_stride=SIZES["compress_stride"],
+        rope=RotaryConfig(),
+    )
+
+
+def _nsa(x: dict[str, jax.Array], mask, sizes=SIZES) -> jax.Array:
+    k_cmp, v_cmp = _compressed(x)
+    return nsa_attention(x["q"], k_cmp, v_cmp, x["k_slc"], x["v_slc"], x["k_win"], x["v_win"], x["gates"], mask, **sizes)
+
+
+def _selection(x: dict[str, jax.Array], allowed: jax.Array, sizes=SIZES) -> jax.Array:
+    k_cmp, _ = _compressed(x)
+    selection_sizes = {name: value for name, value in sizes.items() if name != "window"}
+    return nsa_block_selection(x["q"], k_cmp, allowed, **selection_sizes)
+
+
+def _causal_allowed() -> jax.Array:
+    return jnp.broadcast_to(jnp.tril(jnp.ones((SEQ_LEN, SEQ_LEN), dtype=jnp.bool_)), (BATCH, SEQ_LEN, SEQ_LEN))
+
+
+def test_no_future_leak_through_any_branch():
+    x = _inputs()
+    mask = AttentionMask.causal()
+    out = _nsa(x, mask)
+    selected = _selection(x, _causal_allowed())
+    # Perturbing every branch's keys and values after `last` must change neither the outputs up to it nor their
+    # selection. Position 13 sits inside compression blocks [8, 16) and [12, 20) and selection block [8, 16), so
+    # those blocks straddle it. At 25 the straddling compression block [20, 28) overlaps the earlier selection
+    # block [16, 24), which competes with block 1 for the one free selection slot: reading it would leak keys
+    # 26-27 into the selection scores.
+    noise = jax.random.split(jax.random.key(1), 6)
+    for last in (13, 22, 25):
+        future = (jnp.arange(SEQ_LEN) > last)[None, :, None, None]
+        perturbed = dict(x)
+        for name, key in zip(("k_cmp_raw", "v_cmp_raw", "k_slc", "v_slc", "k_win", "v_win"), noise, strict=True):
+            perturbed[name] = jnp.where(future, x[name] + 10 * jax.random.normal(key, x[name].shape), x[name])
+        out_future = _nsa(perturbed, mask)
+        selected_future = _selection(perturbed, _causal_allowed())
+        np.testing.assert_allclose(out_future[:, : last + 1], out[:, : last + 1], rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(selected_future[:, :, : last + 1], selected[:, :, : last + 1])
+        assert not np.allclose(out_future[:, last + 1 :], out[:, last + 1 :])
+
+
+def test_model_logits_ignore_future_tokens():
+    config = _tiny_config(window=SIZES["window"])
+    tokens = jax.random.randint(jax.random.key(2), (BATCH, SEQ_LEN), 0, config.vocab_size)
+    changed = tokens.at[:, 14:].set((tokens[:, 14:] + 7) % config.vocab_size)
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(config, key=jax.random.key(0))
+        logits = model.logits(tokens)
+        logits_changed = model.logits(changed)
+    np.testing.assert_allclose(logits_changed[:, :14], logits[:, :14], rtol=1e-5, atol=1e-5)
+    assert not np.allclose(logits_changed[:, 14:], logits[:, 14:])
+
+
+def test_selection_has_forced_blocks_and_exactly_top_n():
+    x = _inputs()
+    block, top_n = 4, 4
+    sizes = dict(SIZES, select_block=block, select_top_n=top_n, select_local_blocks=2)
+    selected = _selection(x, _causal_allowed(), sizes)
+    num_blocks = SEQ_LEN // block
+    assert selected.shape == (BATCH, NUM_KV_HEADS, SEQ_LEN, num_blocks)
+
+    queries = jnp.arange(SEQ_LEN)
+    own_block = queries // block
+    # The initial block, the own block and the block before it are always selected.
+    np.testing.assert_array_equal(selected[..., 0], True)
+    np.testing.assert_array_equal(selected[..., queries, own_block], True)
+    has_previous = own_block >= 1
+    np.testing.assert_array_equal(selected[..., queries, jnp.maximum(own_block - 1, 0)][..., has_previous], True)
+    future = jnp.arange(num_blocks)[None, :] > own_block[:, None]
+    np.testing.assert_array_equal(jnp.where(future, selected, False), False)
+    expected_count = jnp.broadcast_to(jnp.minimum(own_block + 1, top_n), selected.shape[:-1])
+    np.testing.assert_array_equal(selected.sum(-1), expected_count)
+
+
+def test_selection_follows_compression_attention():
+    # One KV head, one query head, compression blocks of 2 at stride 2, selection blocks of 2. The query points
+    # along the first axis, and compressed token 1 (keys 2-3) has the largest readable key on that axis besides the
+    # forced blocks, so selection block 1 is picked besides the initial and own blocks.
+    q = jnp.zeros((1, 8, 1, 2)).at[..., 0].set(1.0)
+    k_cmp = jnp.zeros((1, 4, 1, 2)).at[0, :, 0, 0].set(jnp.array([0.0, 5.0, -1.0, 9.0]))
+    allowed = jnp.tril(jnp.ones((8, 8), dtype=jnp.bool_))[None]
+    selected = nsa_block_selection(
+        q, k_cmp, allowed, compress_block=2, compress_stride=2, select_block=2, select_top_n=3, select_local_blocks=1
+    )
+    np.testing.assert_array_equal(selected[0, 0, 7], [True, True, False, True])
+    # Query 6 cannot read compressed token 3 (keys 6-7); block 1 still wins over block 2.
+    np.testing.assert_array_equal(selected[0, 0, 6], [True, True, False, True])
+    np.testing.assert_array_equal(selected[0, 0, 5], [True, True, True, False])
+
+
+def test_selection_branch_alone_with_enough_blocks_is_dense_causal_attention():
+    x = _inputs()
+    x["gates"] = jnp.zeros_like(x["gates"]).at[..., 1].set(1.0)
+    segment_ids = jnp.array([[0] * 11 + [1] * 21, [0] * 20 + [1] * 12], dtype=jnp.int32)
+    for mask in (AttentionMask.causal(), AttentionMask.causal().with_segment_ids(segment_ids)):
+        # Selection blocks of 12 leave a partial trailing block of 8 keys; a single block of 32 is the sequence.
+        for select_block, top_n in ((8, 4), (12, 3), (32, 2)):
+            out = _nsa(x, mask, dict(SIZES, select_block=select_block, select_top_n=top_n))
+            dense = reference_attention(x["q"], x["k_slc"], x["v_slc"], mask, logits_dtype=jnp.float32)
+            np.testing.assert_allclose(out, dense, rtol=1e-5, atol=1e-5)
+
+
+def test_window_branch_is_sliding_window_attention():
+    x = _inputs()
+    x["gates"] = jnp.zeros_like(x["gates"]).at[..., 2].set(1.0)
+    distance = jnp.arange(SEQ_LEN)[:, None] - jnp.arange(SEQ_LEN)[None, :]
+    banded = jnp.broadcast_to((distance >= 0) & (distance < SIZES["window"]), (BATCH, SEQ_LEN, SEQ_LEN))
+    out = _nsa(x, AttentionMask.causal())
+    dense = reference_attention(x["q"], x["k_win"], x["v_win"], banded, logits_dtype=jnp.float32)
+    np.testing.assert_allclose(out, dense, rtol=1e-5, atol=1e-5)
+
+
+def test_compression_branch_is_zero_before_the_first_complete_block():
+    x = _inputs()
+    x["gates"] = jnp.zeros_like(x["gates"]).at[..., 0].set(1.0)
+    out = _nsa(x, AttentionMask.causal())
+    first_block_end = SIZES["compress_block"] - 1
+    np.testing.assert_array_equal(out[:, :first_block_end], 0.0)
+    assert float(jnp.abs(out[:, first_block_end]).max()) > 0
+
+    grads = jax.grad(lambda x: jnp.sum(_nsa(x, AttentionMask.causal()) ** 2))(x)
+    assert all(np.all(np.isfinite(g)) for g in jax.tree.leaves(grads))
+    assert float(jnp.abs(grads["pool_k"]).max()) > 0
+
+
+def _tiny_config(**overrides) -> GrugModelConfig:
+    sizes = dict(SIZES, window=4)
+    sizes.update(overrides)
+    return GrugModelConfig(
+        vocab_size=64,
+        hidden_dim=32,
+        intermediate_dim=64,
+        num_layers=2,
+        num_heads=NUM_Q_HEADS,
+        num_kv_heads=NUM_KV_HEADS,
+        max_seq_len=SEQ_LEN,
+        **sizes,
+    )
+
+
+def test_shared_kv_branches_drop_the_extra_projections():
+    with jax.set_mesh(compact_grug_mesh()):
+        independent = Transformer.init(_tiny_config(), key=jax.random.key(0))
+        shared = Transformer.init(_tiny_config(shared_kv_branches=True), key=jax.random.key(0))
+
+    def count(model):
+        return sum(x.size for x in jax.tree.leaves(eqx.filter(model, eqx.is_array)))
+
+    # Four [d_model, Hkv * head_dim] projections per layer: the compression and window branches' K and V.
+    extra = len(independent.blocks) * 4 * 32 * NUM_KV_HEADS * 8
+    assert count(independent) - count(shared) == extra
+    assert shared.blocks[0].attn.w_k_cmp is None
+
+
+def _train(config: GrugModelConfig) -> tuple[list[float], CausalSelfAttention]:
+    """Train on a repeating pattern for 30 steps; return the losses and the first step's layer-0 attention grads."""
+    # The pattern reaches back further than the window of 4 keys.
+    tokens = jnp.tile(jnp.arange(1, 13, dtype=jnp.int32), 6)[: 2 * config.max_seq_len].reshape(2, -1)
+    weights = jnp.ones_like(tokens, dtype=jnp.float32)
+    optimizer = optax.adam(1e-2)
+
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(config, key=jax.random.key(0))
+        opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
+
+        @eqx.filter_jit
+        def step(model, opt_state):
+            loss, grads = eqx.filter_value_and_grad(lambda m: m.next_token_loss(tokens, weights))(model)
+            updates, opt_state = optimizer.update(grads, opt_state, model)
+            return eqx.apply_updates(model, updates), opt_state, loss, grads
+
+        losses = []
+        first_grads = None
+        for _ in range(30):
+            model, opt_state, loss, grads = step(model, opt_state)
+            if first_grads is None:
+                first_grads = grads.blocks[0].attn
+            losses.append(float(loss))
+    assert first_grads is not None
+    return losses, first_grads
+
+
+def test_nsa_model_trains_and_compression_and_gates_get_gradients():
+    for shared in (False, True):
+        losses, grads = _train(_tiny_config(shared_kv_branches=shared))
+        names = ["cmp_pool_k", "cmp_pool_v", "cmp_proj_k", "cmp_proj_v", "w_gate", "w_q", "w_k", "w_v"]
+        if not shared:
+            names += ["w_k_cmp", "w_v_cmp", "w_k_win", "w_v_win"]
+        for name in names:
+            assert float(jnp.abs(getattr(grads, name)).max()) > 0, (shared, name)
+        assert np.all(np.isfinite(losses))
+        assert losses[-1] < 0.5 * losses[0], (shared, losses)
