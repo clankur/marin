@@ -78,6 +78,12 @@ goes stale on the next commit.
 - Diff: https://marin-community.github.io/marin/grug-diffs/pr-9287/fast_track/index.html
 - Issue: https://github.com/marin-community/marin/pull/9287
 
+### grug-routed-partitions
+- Path: `experiments/grug/routed_partitions/`
+- Origin: base
+- Status: active
+- Purpose: Learned content partitions for attention; keys join their nearest centroid, each query reads its top partitions plus a local window through a gated softmax that gives the router a cross-entropy gradient, with a Switch-style load-balancing loss.
+
 ### grugformer-vs-hackable-125m
 - Path: `experiments/speedrun/grugformer_vs_hackable_125m/grugformer_vs_hackable_125m.py`
 - Introduced: 5efe76834
