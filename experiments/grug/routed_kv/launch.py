@@ -4,10 +4,11 @@
 """grug-routed-kv arm of the L/G sparse-attention comparison, authored as a lazy artifact.
 
 Same data and optimizer as ``experiments/grug/base/launch.py``. The model interleaves local and global layers
-(``layer_pattern="LGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding and
-attend over the whole prefix with routed KV attention (MoBA-style block routing, see ``model.routed_kv_attention``).
-Attention is MQA (one KV head). The dense baseline and the routed-partition arms of the same comparison launch from
-``experiments/grug/routed_partitions/launch.py``.
+(``layer_pattern="LGLGLGLGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding
+and attend over the whole prefix with routed KV attention (MoBA-style block routing, see
+``model.routed_kv_attention``). Attention is MQA (one KV head). G layers run dense causal attention for the first 500
+steps (``dense_warmup_steps``), as every sparse arm of the comparison does. The dense baseline and the
+routed-partition arms of the same comparison launch from ``experiments/grug/routed_partitions/launch.py``.
 
 The run is a function that returns a typed :class:`Checkpoint` handle addressed by an
 explicit ``name@version``. The model, optimizer, data mixture, token budget, and evals
@@ -54,8 +55,9 @@ from experiments.llama import llama3_tokenizer
 # The TPU the training job is dispatched onto. A run-arg, not part of the config's
 # identity: re-running on a different TPU is the same checkpoint. The launcher step
 # runs inline (run_grug dispatches its own Fray job).
-# The G layers mask dense [Q, K] logits, about 8.6 GB in float32 per attention at 16 sequences of 4096 tokens per
-# chip, so the 512-sequence batch needs 32 chips. Every arm of the comparison uses the same slice.
+# Every arm of the comparison uses the same slice and batch. Routed G layers mask [Q, K] logits; built 1024 queries at
+# a time under remat (`attention_query_chunk`), the train step compiles for v5p-64 (32 chips, 16 sequences of 4096
+# tokens per chip) to an estimated 8.8 GB peak per chip, of 95 GB.
 _TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-64")
 
 # Nemotron CC mixture weights: the corpus's TiB proportions, plus starcoder and
@@ -75,24 +77,26 @@ _PROOFPILE_WEIGHT = 0.055
 _COMPARISON_GROUP = "grug-sparse-lg-4k"
 
 
-# The layout every arm of the comparison shares: about 146M parameters, 6 layers alternating local RoPE window
-# layers and global NoPE layers, MQA.
+# The layout every arm of the comparison shares: about 379M parameters (116M outside the embeddings), 12 layers
+# alternating local RoPE window layers and global NoPE layers, 8 query heads of 128 dims, MQA.
 # Routed G layers. A query reads its own 128-key block up to itself plus its 4 best earlier blocks: 536.5 keys on
 # average over the 4096 positions and 640 at the last, the mean of the routed-partition arms (536). Every block's
-# mean key is scored as well.
+# mean key is scored as well. G layers run dense causal attention for the first 500 of the 2000 steps.
 GRUG_LG_ROUTED_KV_MODEL = GrugModelConfig(
     vocab_size=128_256,
-    hidden_dim=512,
-    intermediate_dim=1792,
-    num_layers=6,
+    hidden_dim=1024,
+    intermediate_dim=3584,
+    num_layers=12,
     num_heads=8,
     num_kv_heads=1,
     max_seq_len=4096,
     head_dim=None,
-    layer_pattern="LGLGLG",
+    layer_pattern="LGLGLGLGLGLG",
     sliding_window=32,
     kv_block_size=128,
     kv_top_k=5,
+    dense_warmup_steps=500,
+    attention_query_chunk=1024,
 )
 
 
