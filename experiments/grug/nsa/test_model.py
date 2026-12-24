@@ -1,11 +1,15 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import jmp
 import numpy as np
 import optax
+from levanter.data.text.examples import GrugLmExample
 from levanter.grug.attention import AttentionMask, RotaryConfig, reference_attention
 from levanter.grug.sharding import compact_grug_mesh
 
@@ -17,6 +21,7 @@ from experiments.grug.nsa.model import (
     nsa_attention,
     nsa_block_selection,
 )
+from experiments.grug.nsa.train import _make_train_step, initial_state
 
 BATCH = 2
 SEQ_LEN = 32
@@ -251,3 +256,56 @@ def test_nsa_model_trains_and_compression_and_gates_get_gradients():
             assert float(jnp.abs(getattr(grads, name)).max()) > 0, (shared, name)
         assert np.all(np.isfinite(losses))
         assert losses[-1] < 0.5 * losses[0], (shared, losses)
+
+
+def test_dense_global_layer_is_causal_attention_without_rope():
+    config = dataclasses.replace(
+        _tiny_config(), num_kv_heads=1, layer_pattern="LG", route_global=False, sliding_window=4
+    )
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(config, key=jax.random.key(0))
+    # Dense and sliding-window layers carry no NSA weights.
+    for block in model.blocks:
+        assert block.attn.w_gate is None and block.attn.cmp_pool_k is None and block.attn.w_k_cmp is None
+    attn = model.blocks[1].attn
+    x = jax.random.normal(jax.random.key(2), (BATCH, 16, config.hidden_dim))
+
+    def heads(w):
+        return (x @ np.asarray(w)).reshape(BATCH, 16, -1, HEAD_DIM)
+
+    expected = reference_attention(
+        heads(attn.w_q), heads(attn.w_k), heads(attn.w_v), AttentionMask.causal(), logits_dtype=jnp.float32
+    )
+    with jax.set_mesh(compact_grug_mesh()):
+        out = attn(x, AttentionMask.causal())
+    np.testing.assert_allclose(out, expected.reshape(BATCH, 16, -1) @ np.asarray(attn.w_o), rtol=1e-5, atol=1e-6)
+
+
+def test_layered_model_does_not_read_future_tokens():
+    config = dataclasses.replace(_tiny_config(), num_kv_heads=1, layer_pattern="LG", sliding_window=4)
+    tokens = jax.random.randint(jax.random.key(1), (BATCH, SEQ_LEN), 0, config.vocab_size)
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(config, key=jax.random.key(0))
+        logits = eqx.filter_jit(lambda m, t: m.logits(t))
+        base = logits(model, tokens)
+        for position in (0, 5, 17, 30):
+            noise = jax.random.randint(jax.random.key(position), tokens.shape, 0, config.vocab_size)
+            perturbed = jnp.where(jnp.arange(SEQ_LEN) > position, noise, tokens)
+            out = logits(model, perturbed)
+            np.testing.assert_array_equal(out[:, : position + 1], base[:, : position + 1])
+            assert not np.array_equal(out[:, position + 1 :], base[:, position + 1 :])
+
+
+def test_train_step_takes_the_donated_initial_state():
+    # The train step donates the state, so every weight of the initial model must own its buffer.
+    config = _tiny_config()
+    tokens = jax.random.randint(jax.random.key(1), (BATCH, SEQ_LEN), 0, config.vocab_size)
+    batch = GrugLmExample(
+        tokens=tokens, loss_weight=jnp.ones(tokens.shape, jnp.float32), attn_mask=AttentionMask.causal()
+    )
+    optimizer = optax.adam(1e-2)
+    mp = jmp.get_policy("f32")
+    with jax.set_mesh(compact_grug_mesh()):
+        state = initial_state(config, optimizer=optimizer, mp=mp, key=jax.random.key(0), ema_beta=None)
+        state, metrics, _ = _make_train_step(optimizer, mp, z_loss_weight=0.0, ema_beta=None)(state, batch)
+    assert np.isfinite(float(metrics["train/loss"]))

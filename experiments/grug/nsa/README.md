@@ -28,23 +28,32 @@ By default each branch has its own K and V projections, as in the paper, to keep
 
 RoPE is applied to q and to the selection and window keys. Compression reads the keys before RoPE; each compressed key
 then gets RoPE at its block's last position, so its score sees the distance from the query back to the newest key it
-summarizes.
+summarizes. NoPE layers (below) apply no RoPE anywhere.
 
 With `select_top_n * select_block` at least the sequence length and only the selection gate open, the output equals
 dense causal attention.
 
+## Layer layout
+
+`layer_pattern` interleaves local and global layers, one letter per layer. `L` layers use RoPE and causal attention
+over the last `sliding_window` keys. `G` layers use no positional encoding (NoPE) and NSA over the whole prefix, or
+dense causal attention with `route_global=False`. Only NSA layers carry the branch K/V, compression maps and gates.
+Without `layer_pattern`, every layer is a RoPE NSA layer.
+
 ## Parameters
 
-At the 130M launch config (8 KV heads of 64, 6 layers), independent branch K/V add four `512 x 512` projections per
-layer: about 1.05M per layer and 6.96M in total, 4.7% of all parameters and 40% of the non-embedding ones. The
-compression maps and gates add 0.11M per layer (0.66M total), which is all `shared_kv_branches=True` adds.
+At the launch config (`LGLGLG`, one KV head of 64, hidden 512), each NSA layer adds four `512 x 64` branch K/V
+projections (131,072 parameters), compression maps (12,288) and gates (12,288): 466,944 over the three G layers. The
+launch takes them back out of the MLP (width 1716 instead of 1792), so the model has as many parameters as the dense
+MQA arm. `shared_kv_branches=True` drops the branch K/V projections.
 
 ## Cost
 
-At the launch sizes (`compress_block=32`, `compress_stride=16`, `select_block=64`, `select_top_n=16`, `window=512`),
-the last query of a 4096-token sequence reads 255 compressed tokens, 16 selected blocks of 64 (1024 keys, including
-the initial block and 2 local blocks), and 512 window keys: 1791 key reads of up to 4096. The window overlaps the
-local blocks, so fewer distinct raw keys are read.
+At the launch sizes (`compress_block=32`, `compress_stride=16`, `select_block=32`, `select_top_n=13`,
+`select_local_blocks=2`, `window=32`), a query in a 4096-token sequence reads on average 126.6 compressed tokens,
+381.0 keys of its selected blocks and 31.9 window keys: 539.4 reads, and 703 at the last position. With independent
+branch K/V these come from separate caches; with shared K/V the window overlaps the local blocks, so fewer distinct
+keys are read.
 
 The selection and window branches materialize the full `[Q, K]` logits and mask them, so the layer costs more than
 dense reference attention in FLOPs and memory, not less. The sparsity is only in the math. A real speedup needs
@@ -60,6 +69,10 @@ NSA's kernel: compressed attention, then a block-sparse kernel that loads each G
 - The gate is a linear layer plus sigmoid, not an MLP.
 
 ## Launch
+
+`launch.py` builds the NSA arm (`nsa`) of the L/G sparse-attention comparison. The dense baseline and the
+routed-partition arms launch from `experiments/grug/routed_partitions/launch.py`, the routed-KV arm from
+`experiments/grug/routed_kv/launch.py`.
 
 ```bash
 uv run python experiments/grug/nsa/launch.py --version dev --run

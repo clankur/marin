@@ -6,6 +6,7 @@ import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
 import equinox as eqx
 import jax
@@ -23,7 +24,7 @@ from levanter.analysis.backward_flow import (
     trace_backward_activation,
     trace_grads,
 )
-from levanter.grug.attention import AttentionMask, RotaryConfig, apply_rotary_embedding
+from levanter.grug.attention import AttentionMask, RotaryConfig, apply_rotary_embedding, attention
 from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 from levanter.grug.sharding import Pbatch, Pembed_vocab, Plm_head, Plogits, unshard
 from levanter.kernels.pallas.autotune_utils import named_sharding_of
@@ -32,6 +33,15 @@ from levanter.kernels.pallas.autotune_utils import named_sharding_of
 _MASKED_LOGIT = -1e9
 # Branch order along the last axis of the gates.
 _BRANCHES = ("cmp", "slc", "win")
+
+
+class LayerMode(StrEnum):
+    """The attention a layer runs."""
+
+    SPARSE = "sparse"
+    """Native Sparse Attention."""
+    DENSE = "dense"
+    SLIDING_WINDOW = "sliding_window"
 
 
 @dataclass(frozen=True)
@@ -63,9 +73,21 @@ class GrugModelConfig:
     window: int = 512
     # False gives each branch its own K and V projections, as in the paper. True shares one K and V projection.
     shared_kv_branches: bool = False
+    # Interleaved local and global layers, one letter per layer. "L": RoPE and causal attention over the last
+    # `sliding_window` keys. "G": no positional encoding (NoPE) and NSA over the whole prefix, or dense causal
+    # attention if not `route_global`. None makes every layer a RoPE NSA layer.
+    layer_pattern: str | None = None
+    route_global: bool = True
+    sliding_window: int = 32
 
     def __post_init__(self) -> None:
         _ = self.inferred_head_dim
+        if self.layer_pattern is not None and (
+            len(self.layer_pattern) != self.num_layers or set(self.layer_pattern) - {"L", "G"}
+        ):
+            raise ValueError(f"layer_pattern needs one L or G per layer, got {self.layer_pattern!r}")
+        if self.sliding_window <= 0:
+            raise ValueError(f"sliding_window must be positive, got {self.sliding_window}")
         if self.num_heads % self.num_kv_heads != 0:
             raise ValueError("num_heads must be divisible by num_kv_heads for grouped-query attention")
         if self.vocab_size <= 0:
@@ -105,29 +127,41 @@ class GrugModelConfig:
             )
         return self.hidden_dim // self.num_heads
 
+    def layer_mode(self, layer_index: int) -> LayerMode:
+        if self.layer_pattern is None:
+            return LayerMode.SPARSE
+        if self.layer_pattern[layer_index] == "L":
+            return LayerMode.SLIDING_WINDOW
+        return LayerMode.SPARSE if self.route_global else LayerMode.DENSE
+
+    def uses_rope(self, layer_index: int) -> bool:
+        return self.layer_pattern is None or self.layer_pattern[layer_index] == "L"
+
 
 class CausalSelfAttention(eqx.Module):
     w_q: jax.Array
     # Selection-branch K and V. With shared_kv_branches they feed all three branches.
     w_k: jax.Array
     w_v: jax.Array
+    # The rest are NSA-layer weights, None in dense and sliding-window layers.
     # Compression- and window-branch K and V; None with shared_kv_branches.
     w_k_cmp: jax.Array | None
     w_v_cmp: jax.Array | None
     w_k_win: jax.Array | None
     w_v_win: jax.Array | None
     # Compression map: per-position, per-channel pooling weights [block, Hkv, D], then a per-head [Hkv, D, D] linear.
-    cmp_pool_k: jax.Array
-    cmp_pool_v: jax.Array
-    cmp_proj_k: jax.Array
-    cmp_proj_v: jax.Array
+    cmp_pool_k: jax.Array | None
+    cmp_pool_v: jax.Array | None
+    cmp_proj_k: jax.Array | None
+    cmp_proj_v: jax.Array | None
     # Per-head branch gates from the block input: [d_model, Hq * 3], ordered as _BRANCHES.
-    w_gate: jax.Array
+    w_gate: jax.Array | None
     w_o: jax.Array
     cfg: GrugModelConfig = eqx.field(static=True)
+    layer_index: int = eqx.field(static=True)
 
     @staticmethod
-    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray) -> "CausalSelfAttention":
+    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray, layer_index: int) -> "CausalSelfAttention":
         k_q, k_k, k_v, k_kc, k_vc, k_kw, k_vw, k_g, k_o = random.split(key, 9)
         d_model, n_heads, n_kv_heads, head_dim = cfg.hidden_dim, cfg.num_heads, cfg.num_kv_heads, cfg.inferred_head_dim
         std = cfg.initializer_std
@@ -135,10 +169,18 @@ class CausalSelfAttention(eqx.Module):
         def kv_weight(k: PRNGKeyArray) -> jax.Array:
             return reshard(_init_weight(k, (d_model, n_kv_heads * head_dim), std), P("data", "model"))
 
-        independent = not cfg.shared_kv_branches
-        # The compression map starts as mean pooling, so compressed keys start as MoBA-style block-mean keys.
-        pool = jnp.full((cfg.compress_block, n_kv_heads, head_dim), 1.0 / cfg.compress_block, dtype=jnp.float32)
-        proj = jnp.broadcast_to(jnp.eye(head_dim, dtype=jnp.float32), (n_kv_heads, head_dim, head_dim))
+        sparse = cfg.layer_mode(layer_index) == LayerMode.SPARSE
+        independent = sparse and not cfg.shared_kv_branches
+
+        # The compression map starts as mean pooling, so compressed keys start as MoBA-style block-mean keys. Each
+        # weight gets its own buffer: the train step donates the state, and a buffer shared by two leaves cannot be
+        # donated twice.
+        def pool() -> jax.Array:
+            return jnp.full((cfg.compress_block, n_kv_heads, head_dim), 1.0 / cfg.compress_block, dtype=jnp.float32)
+
+        def proj() -> jax.Array:
+            return jnp.broadcast_to(jnp.eye(head_dim, dtype=jnp.float32), (n_kv_heads, head_dim, head_dim))
+
         return CausalSelfAttention(
             w_q=reshard(_init_weight(k_q, (d_model, n_heads * head_dim), std), P("data", "model")),
             w_k=kv_weight(k_k),
@@ -147,13 +189,16 @@ class CausalSelfAttention(eqx.Module):
             w_v_cmp=kv_weight(k_vc) if independent else None,
             w_k_win=kv_weight(k_kw) if independent else None,
             w_v_win=kv_weight(k_vw) if independent else None,
-            cmp_pool_k=pool,
-            cmp_pool_v=pool,
-            cmp_proj_k=proj,
-            cmp_proj_v=proj,
-            w_gate=reshard(_init_weight(k_g, (d_model, n_heads * len(_BRANCHES)), std), P("data", None)),
+            cmp_pool_k=pool() if sparse else None,
+            cmp_pool_v=pool() if sparse else None,
+            cmp_proj_k=proj() if sparse else None,
+            cmp_proj_v=proj() if sparse else None,
+            w_gate=(
+                reshard(_init_weight(k_g, (d_model, n_heads * len(_BRANCHES)), std), P("data", None)) if sparse else None
+            ),
             w_o=reshard(_init_weight(k_o, (n_heads * head_dim, d_model), std), P("model", "data")),
             cfg=cfg,
+            layer_index=layer_index,
         )
 
     @trace_grads
@@ -162,11 +207,22 @@ class CausalSelfAttention(eqx.Module):
         cfg = self.cfg
         head_dim = cfg.inferred_head_dim
         seq_len = x.shape[1]
+        mode = cfg.layer_mode(self.layer_index)
+        rope = cfg.rope if cfg.uses_rope(self.layer_index) else None
 
         def heads(w: jax.Array) -> jax.Array:
             return rearrange(jnp.einsum("bsh,hd->bsd", x, w), "... (n d) -> ... n d", d=head_dim)
 
         q, k_slc, v_slc = heads(self.w_q), heads(self.w_k), heads(self.w_v)
+        if mode != LayerMode.SPARSE:
+            if rope is not None:
+                q, k_slc = apply_rotary_embedding(q, k_slc, seq_len=seq_len, head_dim=head_dim, rope=rope)
+            layer_mask = sliding_window_mask(mask, cfg.sliding_window) if mode == LayerMode.SLIDING_WINDOW else mask
+            attn_out = rearrange(attention(q, k_slc, v_slc, layer_mask), "... n d -> ... (n d)")
+            return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
+
+        assert self.cmp_pool_k is not None and self.cmp_pool_v is not None and self.w_gate is not None
+        assert self.cmp_proj_k is not None and self.cmp_proj_v is not None
         if cfg.shared_kv_branches:
             k_cmp, v_cmp, k_win, v_win = k_slc, v_slc, k_slc, v_slc
         else:
@@ -184,13 +240,16 @@ class CausalSelfAttention(eqx.Module):
             self.cmp_proj_k,
             self.cmp_proj_v,
             compress_stride=cfg.compress_stride,
-            rope=cfg.rope,
+            rope=rope,
         )
-        q, k_slc = apply_rotary_embedding(q, k_slc, seq_len=seq_len, head_dim=head_dim, rope=cfg.rope)
-        if cfg.shared_kv_branches:
+        if rope is not None:
+            q, k_slc = apply_rotary_embedding(q, k_slc, seq_len=seq_len, head_dim=head_dim, rope=rope)
+            if cfg.shared_kv_branches:
+                k_win = k_slc
+            else:
+                k_win, _ = apply_rotary_embedding(k_win, k_win, seq_len=seq_len, head_dim=head_dim, rope=rope)
+        elif cfg.shared_kv_branches:
             k_win = k_slc
-        else:
-            k_win, _ = apply_rotary_embedding(k_win, k_win, seq_len=seq_len, head_dim=head_dim, rope=cfg.rope)
 
         gates = jax.nn.sigmoid(jnp.einsum("bsh,hg->bsg", x, self.w_gate).astype(jnp.float32))
         gates = rearrange(gates, "... (n c) -> ... n c", c=len(_BRANCHES))
@@ -215,6 +274,14 @@ class CausalSelfAttention(eqx.Module):
         return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
 
 
+def sliding_window_mask(mask: AttentionMask | jax.Array, window: int) -> AttentionMask | jax.Array:
+    """Restrict `mask` to each query's last `window` keys, itself included."""
+    if isinstance(mask, AttentionMask):
+        return mask.with_sliding_window(window)
+    positions = jnp.arange(mask.shape[-1])
+    return jnp.logical_and(mask, (positions[:, None] - positions[None, :]) < window)
+
+
 def _compression_starts(seq_len: int, *, compress_block: int, compress_stride: int) -> np.ndarray:
     """Start positions of the compression blocks that fit entirely in the sequence."""
     if seq_len < compress_block:
@@ -237,7 +304,7 @@ def _compress_kv_math(
     proj_v: Float[Array, "Hkv D D"],
     *,
     compress_stride: int,
-    rope: RotaryConfig,
+    rope: RotaryConfig | None,
 ) -> tuple[Float[Array, "B C Hkv D"], Float[Array, "B C Hkv D"]]:
     seq_len, head_dim = k.shape[1], k.shape[-1]
     compress_block = pool_k.shape[0]
@@ -251,6 +318,8 @@ def _compress_kv_math(
         return jnp.einsum("bchd,hde->bche", pooled, proj.astype(x.dtype))
 
     k_cmp, v_cmp = compress(k, pool_k, proj_k), compress(v, pool_v, proj_v)
+    if rope is None:
+        return k_cmp, v_cmp
     # RoPE at the block's last position: the query-key score then sees the distance back to the newest key the
     # compressed token summarizes.
     block_end = jnp.asarray(index[:, -1] if index.shape[0] else np.zeros((0,), np.int32))
@@ -269,12 +338,13 @@ def compress_kv(
     proj_v: Float[Array, "Hkv D D"],
     *,
     compress_stride: int,
-    rope: RotaryConfig,
+    rope: RotaryConfig | None,
 ) -> tuple[Float[Array, "B C Hkv D"], Float[Array, "B C Hkv D"]]:
     """Map each block of `L` keys (and values) at stride `compress_stride` to one compressed key (and value).
 
     The map is a learned per-position, per-channel weighted sum over the block followed by a per-head linear layer.
     Only blocks that fit entirely in the sequence are compressed, so there are `(S - L) // stride + 1` of them.
+    The compressed keys get `rope` at their block's last position; None leaves them without positional encoding.
     """
     fn = functools.partial(_compress_kv_math, compress_stride=compress_stride, rope=rope)
     out_sharding = named_sharding_of(k)
@@ -450,9 +520,9 @@ def nsa_attention(
 ) -> Float[Array, "B Q Hq D"]:
     """Native Sparse Attention: `sum_c gates[..., c] * Attn_c` over the compression, selection and window branches.
 
-    `q`, `k_slc` and `k_win` carry RoPE; `k_cmp` and `v_cmp` come from `compress_kv`. The selection and window
-    branches materialize the full `[Q, K]` logits and mask them, so this costs as much as dense reference attention;
-    the sparsity is in the math only.
+    In RoPE layers `q`, `k_slc` and `k_win` carry RoPE; `k_cmp` and `v_cmp` come from `compress_kv`. The selection
+    and window branches each materialize the full `[Q, K]` logits and mask them, so this costs more than dense
+    reference attention; the sparsity is in the math only.
     """
     if q.shape[1] != k_slc.shape[1]:
         raise ValueError("NSA attention is self-attention: q and k need the same sequence length")
@@ -521,11 +591,11 @@ class Block(eqx.Module):
     mlp: MLP
 
     @staticmethod
-    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray) -> "Block":
+    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray, layer_index: int) -> "Block":
         attn_key, mlp_key = random.split(key, 2)
         return Block(
             rms_attn=RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps),
-            attn=CausalSelfAttention.init(cfg, key=attn_key),
+            attn=CausalSelfAttention.init(cfg, key=attn_key, layer_index=layer_index),
             rms_mlp=RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps),
             mlp=MLP.init(cfg, key=mlp_key),
         )
@@ -553,7 +623,7 @@ class Transformer(eqx.Module):
             _init_weight(embed_key, (cfg.vocab_size, cfg.hidden_dim), cfg.initializer_std), Pembed_vocab
         )
         output_proj = reshard(_init_weight(out_key, (cfg.hidden_dim, cfg.vocab_size), cfg.initializer_std), Plm_head)
-        blocks = tuple(Block.init(cfg, key=layer_key) for layer_key in block_keys)
+        blocks = tuple(Block.init(cfg, key=layer_key, layer_index=i) for i, layer_key in enumerate(block_keys))
         final_norm = RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps)
         return Transformer(
             token_embed=token_embed,
@@ -651,6 +721,7 @@ __all__ = [
     "Block",
     "CausalSelfAttention",
     "GrugModelConfig",
+    "LayerMode",
     "RMSNorm",
     "Transformer",
     "compress_kv",
@@ -658,4 +729,5 @@ __all__ = [
     "debug_mesh_and_token_pspec",
     "nsa_attention",
     "nsa_block_selection",
+    "sliding_window_mask",
 ]
