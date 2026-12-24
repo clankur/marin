@@ -42,10 +42,19 @@ Without `layer_pattern`, every layer is a RoPE NSA layer.
 
 ## Parameters
 
-At the launch config (`LGLGLG`, one KV head of 64, hidden 512), each NSA layer adds four `512 x 64` branch K/V
-projections (131,072 parameters), compression maps (12,288) and gates (12,288): 466,944 over the three G layers. The
-launch takes them back out of the MLP (width 1716 instead of 1792), so the model has as many parameters as the dense
-MQA arm. `shared_kv_branches=True` drops the branch K/V projections.
+At the launch config (`LGLGLGLGLGLG`, one KV head of 128, hidden 1024), each NSA layer adds four `1024 x 128` branch
+K/V projections (524,288 parameters), compression maps (40,960) and gates (24,576): 3,538,944 over the six G layers.
+The launch takes them back out of the MLP (width 3440 instead of 3584), so the model has as many parameters as the
+dense MQA arm. `shared_kv_branches=True` drops the branch K/V projections.
+
+## Dense warmup
+
+For the first `dense_warmup_steps` training steps, NSA layers run dense causal attention instead of the three gated
+branches: the same `attention` call a dense G layer makes, on q and the selection branch's k and v (the layer's
+`w_q`, `w_k`, `w_v`, which a dense G layer built from the same key also has). A run with a warmup therefore starts
+exactly as the dense arm does. The compression and window branches' K/V, the compression maps and the gates get no
+gradient during the warmup; weight decay still shrinks them (by about 4% over the launch's 500 warmup steps). The
+train step switches with `lax.cond` on the step count; evaluation always runs NSA, whatever the step.
 
 ## Cost
 
@@ -58,6 +67,18 @@ keys are read.
 The selection and window branches materialize the full `[Q, K]` logits and mask them, so the layer costs more than
 dense reference attention in FLOPs and memory, not less. The sparsity is only in the math. A real speedup needs
 NSA's kernel: compressed attention, then a block-sparse kernel that loads each GQA group's selected blocks once.
+
+`attention_query_chunk` bounds the memory: the layer builds its logits that many queries at a time, each chunk under
+`jax.checkpoint`, so the backward pass holds one chunk's `[Q, K]` arrays at a time. The output and gradients are the
+same as without it. The launch uses chunks of 1024.
+
+## Recall eval
+
+Every eval also logs the loss on recall positions (`experiments/grug/recall_eval.py`, shared by every variant of the
+comparison): positions whose next token occurred earlier in the same document but not among the last 32 tokens (the
+L layers' window), and is not one of the 100 most frequent targets of the recall eval batches. Only a global layer can
+see the earlier occurrence, so these positions measure what its sparse attention retrieves. It logs
+`eval/recall/{loss,accuracy,position_fraction,other_loss,positions}`.
 
 ## Departures from the paper
 

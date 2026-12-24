@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import jmp
 import numpy as np
 import optax
+import pytest
 from levanter.data.text.examples import GrugLmExample
 from levanter.grug.attention import AttentionMask, RotaryConfig, reference_attention
 from levanter.grug.sharding import compact_grug_mesh
@@ -281,8 +282,134 @@ def test_dense_global_layer_is_causal_attention_without_rope():
     np.testing.assert_allclose(out, expected.reshape(BATCH, 16, -1) @ np.asarray(attn.w_o), rtol=1e-5, atol=1e-6)
 
 
-def test_layered_model_does_not_read_future_tokens():
+def _mask(segmented: bool) -> AttentionMask:
+    """Causal, or causal over two packed documents per row whose boundaries differ between the rows."""
+    if not segmented:
+        return AttentionMask.causal()
+    segment_ids = jnp.array([[0] * 13 + [1] * 19, [0] * 22 + [1] * 10], dtype=jnp.int32)
+    return AttentionMask.causal().with_segment_ids(segment_ids)
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+@pytest.mark.parametrize("chunk", [4, 8])
+def test_query_chunks_give_the_same_output_and_gradients(chunk: int, segmented: bool):
+    x = _inputs()
+    names = ("q", "k_cmp_raw", "v_cmp_raw", "k_slc", "v_slc", "k_win", "v_win", "gates")
+    mask = _mask(segmented)
+
+    def run(arrays, query_chunk):
+        inputs = dict(x, **dict(zip(names, arrays, strict=True)))
+        k_cmp, v_cmp = _compressed(inputs)
+        out = nsa_attention(
+            inputs["q"],
+            k_cmp,
+            v_cmp,
+            inputs["k_slc"],
+            inputs["v_slc"],
+            inputs["k_win"],
+            inputs["v_win"],
+            inputs["gates"],
+            mask,
+            **SIZES,
+            query_chunk=query_chunk,
+        )
+        return jnp.sum(jnp.sin(out)), out
+
+    grad = jax.value_and_grad(run, has_aux=True)
+    arrays = tuple(x[name] for name in names)
+    (_, whole), whole_grads = grad(arrays, None)
+    (_, chunked), chunked_grads = grad(arrays, chunk)
+    np.testing.assert_allclose(chunked, whole, rtol=1e-5, atol=1e-5)
+    # The random compression maps make some gradients large (up to ~100), so float error is relative to the scale.
+    for chunked_grad, whole_grad in zip(chunked_grads, whole_grads, strict=True):
+        np.testing.assert_allclose(chunked_grad, whole_grad, rtol=1e-5, atol=1e-5 * float(jnp.abs(whole_grad).max()))
+
+
+def test_chunked_model_has_the_same_loss_and_gradients():
     config = dataclasses.replace(_tiny_config(), num_kv_heads=1, layer_pattern="LG", sliding_window=4)
+    tokens = jax.random.randint(jax.random.key(1), (BATCH, SEQ_LEN), 0, config.vocab_size)
+    weights = jnp.ones_like(tokens, dtype=jnp.float32)
+    with jax.set_mesh(compact_grug_mesh()):
+        results = []
+        for query_chunk in (None, 8):
+            chunked = dataclasses.replace(config, attention_query_chunk=query_chunk)
+            model = Transformer.init(chunked, key=jax.random.key(0))
+            results.append(
+                eqx.filter_jit(eqx.filter_value_and_grad(lambda m: m.next_token_loss(tokens, weights)))(model)
+            )
+    (loss, grads), (chunked_loss, chunked_grads) = results
+    np.testing.assert_allclose(chunked_loss, loss, rtol=1e-6)
+    for chunked_grad, grad in zip(jax.tree.leaves(chunked_grads), jax.tree.leaves(grads), strict=True):
+        np.testing.assert_allclose(chunked_grad, grad, rtol=1e-4, atol=1e-7)
+
+
+def test_global_layer_runs_dense_attention_during_the_warmup():
+    # An NSA G layer and a dense G layer built from the same key have the same q, k, v and o weights (the NSA layer's
+    # k and v are its selection branch's). In the warmup the NSA layer must give the dense layer's output exactly;
+    # after it, the NSA output.
+    config = dataclasses.replace(
+        _tiny_config(), num_kv_heads=1, layer_pattern="LG", sliding_window=4, attention_query_chunk=8
+    )
+    x = jax.random.normal(jax.random.key(2), (BATCH, SEQ_LEN, config.hidden_dim))
+    mask = AttentionMask.causal()
+    with jax.set_mesh(compact_grug_mesh()):
+        nsa = Transformer.init(config, key=jax.random.key(0)).blocks[1].attn
+        dense = Transformer.init(dataclasses.replace(config, route_global=False), key=jax.random.key(0)).blocks[1].attn
+        run = eqx.filter_jit(lambda attn, x, flag: attn(x, mask, flag))
+        warmup = run(nsa, x, jnp.asarray(True))
+        after = run(nsa, x, jnp.asarray(False))
+        dense_out = run(dense, x, False)
+        nsa_out = run(nsa, x, False)
+    np.testing.assert_array_equal(warmup, dense_out)
+    np.testing.assert_array_equal(after, nsa_out)
+    assert not np.allclose(nsa_out, dense_out)
+
+
+def test_train_step_is_the_dense_arm_during_the_warmup():
+    batch = GrugLmExample(
+        tokens=jnp.tile(jnp.arange(1, 13, dtype=jnp.int32), 6)[: 2 * SEQ_LEN].reshape(2, SEQ_LEN),
+        loss_weight=jnp.ones((2, SEQ_LEN), dtype=jnp.float32),
+        attn_mask=AttentionMask.causal(),
+    )
+    config = dataclasses.replace(_tiny_config(), num_kv_heads=1, layer_pattern="LG", sliding_window=4)
+    warmup_config = dataclasses.replace(config, dense_warmup_steps=2, attention_query_chunk=8)
+    dense_config = dataclasses.replace(config, route_global=False)
+    optimizer = optax.adam(1e-2)
+    mp = jmp.get_policy("f32")
+    train_step = _make_train_step(optimizer, mp, z_loss_weight=0.0, ema_beta=None)
+
+    def shared(params: Transformer) -> list[jax.Array]:
+        # Every weight the dense arm has too: NSA's compression, extra branch K/V and gate weights are left out.
+        blocks = [(b.rms_attn, b.attn.w_q, b.attn.w_k, b.attn.w_v, b.attn.w_o, b.rms_mlp, b.mlp) for b in params.blocks]
+        return jax.tree.leaves((params.token_embed, params.output_proj, params.final_norm, blocks))
+
+    with jax.set_mesh(compact_grug_mesh()):
+        state = initial_state(warmup_config, optimizer=optimizer, mp=mp, key=jax.random.PRNGKey(0), ema_beta=None)
+        dense = initial_state(dense_config, optimizer=optimizer, mp=mp, key=jax.random.PRNGKey(0), ema_beta=None)
+        initial_gate = np.asarray(state.params.blocks[1].attn.w_gate)
+        for _ in range(2):
+            state, metrics, _ = train_step(state, batch)
+            dense, dense_metrics, _ = train_step(dense, batch)
+            assert float(metrics["train/loss"]) == float(dense_metrics["train/loss"])
+        for leaf, dense_leaf in zip(shared(state.params), shared(dense.params), strict=True):
+            np.testing.assert_array_equal(leaf, dense_leaf)
+        # The warmup gives the gates no gradient, and Adam with no weight decay leaves them where they were.
+        np.testing.assert_array_equal(state.params.blocks[1].attn.w_gate, initial_gate)
+        # Step 2 is past the warmup: the loss is the NSA model's.
+        nsa_loss = float(
+            eqx.filter_jit(lambda m: m.next_token_loss(batch.tokens, batch.loss_weight, mask=batch.attn_mask))(
+                state.params
+            )
+        )
+        state, metrics, _ = train_step(state, batch)
+    np.testing.assert_allclose(float(metrics["train/loss"]), nsa_loss, rtol=1e-6)
+
+
+@pytest.mark.parametrize("query_chunk", [None, 8])
+def test_layered_model_does_not_read_future_tokens(query_chunk: int | None):
+    config = dataclasses.replace(
+        _tiny_config(), num_kv_heads=1, layer_pattern="LG", sliding_window=4, attention_query_chunk=query_chunk
+    )
     tokens = jax.random.randint(jax.random.key(1), (BATCH, SEQ_LEN), 0, config.vocab_size)
     with jax.set_mesh(compact_grug_mesh()):
         model = Transformer.init(config, key=jax.random.key(0))

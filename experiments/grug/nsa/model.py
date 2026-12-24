@@ -7,6 +7,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any, TypeVar
 
 import equinox as eqx
 import jax
@@ -31,6 +32,7 @@ from levanter.kernels.pallas.autotune_utils import named_sharding_of
 
 # Fill for masked attention logits; finite so a fully masked row still softmaxes without NaNs.
 _MASKED_LOGIT = -1e9
+T = TypeVar("T")
 # Branch order along the last axis of the gates.
 _BRANCHES = ("cmp", "slc", "win")
 
@@ -71,6 +73,14 @@ class GrugModelConfig:
     select_local_blocks: int = 2
     # Sliding window: the last `window` keys, the query included.
     window: int = 512
+    # Training steps at the start during which NSA layers run dense causal attention instead of the three gated
+    # branches: the same `attention` call as a dense G layer, on q and the selection branch's k and v. The branch K/V
+    # of compression and window, the compression maps and the gates then get no gradient. Only the training step
+    # applies it; evaluation always runs NSA.
+    dense_warmup_steps: int = 0
+    # NSA layers build their [Q, K] and [Q, C] logits for this many queries at a time, under remat, to bound
+    # activation memory; None builds them for the whole sequence at once. The output is the same either way.
+    attention_query_chunk: int | None = None
     # False gives each branch its own K and V projections, as in the paper. True shares one K and V projection.
     shared_kv_branches: bool = False
     # Interleaved local and global layers, one letter per layer. "L": RoPE and causal attention over the last
@@ -109,6 +119,10 @@ class GrugModelConfig:
                 f"compress_block ({self.compress_block}) and select_block ({self.select_block}) must be multiples of"
                 f" compress_stride ({self.compress_stride}) so compression blocks tile selection blocks"
             )
+        if self.dense_warmup_steps < 0:
+            raise ValueError(f"dense_warmup_steps must be non-negative, got {self.dense_warmup_steps}")
+        if self.attention_query_chunk is not None and self.attention_query_chunk <= 0:
+            raise ValueError(f"attention_query_chunk must be positive, got {self.attention_query_chunk}")
         if self.select_local_blocks <= 0:
             raise ValueError(f"select_local_blocks must be positive, got {self.select_local_blocks}")
         if self.select_top_n < 1 + self.select_local_blocks:
@@ -203,7 +217,10 @@ class CausalSelfAttention(eqx.Module):
 
     @trace_grads
     @named_call
-    def __call__(self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array) -> Float[Array, "B S D"]:
+    def __call__(
+        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array, dense_attention: jax.Array | bool = False
+    ) -> Float[Array, "B S D"]:
+        """`dense_attention` (the dense warmup) makes an NSA layer run dense causal attention instead."""
         cfg = self.cfg
         head_dim = cfg.inferred_head_dim
         seq_len = x.shape[1]
@@ -221,57 +238,103 @@ class CausalSelfAttention(eqx.Module):
             attn_out = rearrange(attention(q, k_slc, v_slc, layer_mask), "... n d -> ... (n d)")
             return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
 
-        assert self.cmp_pool_k is not None and self.cmp_pool_v is not None and self.w_gate is not None
-        assert self.cmp_proj_k is not None and self.cmp_proj_v is not None
-        if cfg.shared_kv_branches:
-            k_cmp, v_cmp, k_win, v_win = k_slc, v_slc, k_slc, v_slc
-        else:
-            assert self.w_k_cmp is not None and self.w_v_cmp is not None
-            assert self.w_k_win is not None and self.w_v_win is not None
-            k_cmp, v_cmp = heads(self.w_k_cmp), heads(self.w_v_cmp)
-            k_win, v_win = heads(self.w_k_win), heads(self.w_v_win)
-
-        # Compression reads the keys before RoPE; the compressed key then gets RoPE at its block's last position.
-        k_cmp, v_cmp = compress_kv(
-            k_cmp,
-            v_cmp,
-            self.cmp_pool_k,
-            self.cmp_pool_v,
-            self.cmp_proj_k,
-            self.cmp_proj_v,
-            compress_stride=cfg.compress_stride,
-            rope=rope,
-        )
+        # The selection branch's q and k with RoPE, if any: the warmup's dense attention reads them too.
+        q_rope, k_slc_rope = q, k_slc
         if rope is not None:
-            q, k_slc = apply_rotary_embedding(q, k_slc, seq_len=seq_len, head_dim=head_dim, rope=rope)
-            if cfg.shared_kv_branches:
-                k_win = k_slc
-            else:
-                k_win, _ = apply_rotary_embedding(k_win, k_win, seq_len=seq_len, head_dim=head_dim, rope=rope)
-        elif cfg.shared_kv_branches:
-            k_win = k_slc
+            q_rope, k_slc_rope = apply_rotary_embedding(q, k_slc, seq_len=seq_len, head_dim=head_dim, rope=rope)
 
-        gates = jax.nn.sigmoid(jnp.einsum("bsh,hg->bsg", x, self.w_gate).astype(jnp.float32))
-        gates = rearrange(gates, "... (n c) -> ... n c", c=len(_BRANCHES))
-        attn_out = nsa_attention(
-            q,
-            k_cmp,
-            v_cmp,
-            k_slc,
-            v_slc,
-            k_win,
-            v_win,
-            gates,
-            mask,
-            compress_block=cfg.compress_block,
-            compress_stride=cfg.compress_stride,
-            select_block=cfg.select_block,
-            select_top_n=cfg.select_top_n,
-            select_local_blocks=cfg.select_local_blocks,
-            window=cfg.window,
+        def sparse() -> jax.Array:
+            assert self.cmp_pool_k is not None and self.cmp_pool_v is not None and self.w_gate is not None
+            assert self.cmp_proj_k is not None and self.cmp_proj_v is not None
+            if cfg.shared_kv_branches:
+                k_cmp, v_cmp, k_win, v_win = k_slc, v_slc, k_slc_rope, v_slc
+            else:
+                assert self.w_k_cmp is not None and self.w_v_cmp is not None
+                assert self.w_k_win is not None and self.w_v_win is not None
+                k_cmp, v_cmp = heads(self.w_k_cmp), heads(self.w_v_cmp)
+                k_win, v_win = heads(self.w_k_win), heads(self.w_v_win)
+                if rope is not None:
+                    k_win, _ = apply_rotary_embedding(k_win, k_win, seq_len=seq_len, head_dim=head_dim, rope=rope)
+
+            # Compression reads the keys before RoPE; the compressed key then gets RoPE at its block's last position.
+            k_cmp, v_cmp = compress_kv(
+                k_cmp,
+                v_cmp,
+                self.cmp_pool_k,
+                self.cmp_pool_v,
+                self.cmp_proj_k,
+                self.cmp_proj_v,
+                compress_stride=cfg.compress_stride,
+                rope=rope,
+            )
+            gates = jax.nn.sigmoid(jnp.einsum("bsh,hg->bsg", x, self.w_gate).astype(jnp.float32))
+            gates = rearrange(gates, "... (n c) -> ... n c", c=len(_BRANCHES))
+            return nsa_attention(
+                q_rope,
+                k_cmp,
+                v_cmp,
+                k_slc_rope,
+                v_slc,
+                k_win,
+                v_win,
+                gates,
+                mask,
+                compress_block=cfg.compress_block,
+                compress_stride=cfg.compress_stride,
+                select_block=cfg.select_block,
+                select_top_n=cfg.select_top_n,
+                select_local_blocks=cfg.select_local_blocks,
+                window=cfg.window,
+                query_chunk=cfg.attention_query_chunk,
+            )
+
+        attn_out = dense_warmup_switch(
+            dense_attention, lambda: pin_like(attention(q_rope, k_slc_rope, v_slc, mask), q), sparse
         )
         attn_out = rearrange(attn_out, "... n d -> ... (n d)")
         return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
+
+
+def dense_warmup_switch(dense_attention: jax.Array | bool, dense_fn: Callable[[], T], sparse_fn: Callable[[], T]) -> T:
+    """Run `dense_fn` during the dense warmup and `sparse_fn` after it.
+
+    A Python bool picks the branch at trace time, so evaluation and runs without a warmup trace the sparse path
+    alone. The training step passes a traced flag, and `lax.cond` runs one branch per step.
+    """
+    if isinstance(dense_attention, bool):
+        return dense_fn() if dense_attention else sparse_fn()
+    return jax.lax.cond(dense_attention, dense_fn, sparse_fn)
+
+
+def pin_like(x: jax.Array, like: jax.Array) -> jax.Array:
+    """Give `x` the layout of `like`, so that the dense branch returns the type the sparse branch does."""
+    sharding = named_sharding_of(like)
+    return x if sharding is None else reshard(x, sharding)
+
+
+def map_query_chunks(fn: Callable[..., Any], chunk: int | None, *row_args: jax.Array) -> Any:
+    """`fn(*row_args)`, computed `chunk` queries at a time.
+
+    Every array in `row_args` and in the output has the query axis at position 1.
+    Chunks run one after another under `lax.map`, each under remat, so the backward pass also holds one chunk's
+    intermediates at a time. Each query's output depends only on its own row, so this changes no value.
+    """
+    seq_len = row_args[0].shape[1]
+    if chunk is None or chunk >= seq_len:
+        return fn(*row_args)
+    if seq_len % chunk != 0:
+        raise ValueError(f"the sequence length {seq_len} is not a multiple of the query chunk {chunk}")
+    num_chunks = seq_len // chunk
+
+    def split(x: jax.Array) -> jax.Array:
+        return jnp.moveaxis(x.reshape(x.shape[0], num_chunks, chunk, *x.shape[2:]), 1, 0)
+
+    def merge(y: jax.Array) -> jax.Array:
+        y = jnp.moveaxis(y, 0, 1)
+        return y.reshape(y.shape[0], seq_len, *y.shape[3:])
+
+    chunks = jax.lax.map(jax.checkpoint(lambda args: fn(*args)), tuple(split(x) for x in row_args))
+    return jax.tree.map(merge, chunks)
 
 
 def sliding_window_mask(mask: AttentionMask | jax.Array, window: int) -> AttentionMask | jax.Array:
@@ -411,6 +474,7 @@ def nsa_block_selection(
     select_block: int,
     select_top_n: int,
     select_local_blocks: int,
+    query_positions: Int[Array, " Q"] | None = None,
 ) -> Bool[Array, "B Hkv Q N"]:
     """Pick each query's `select_top_n` selection blocks from the compression branch's attention.
 
@@ -420,15 +484,19 @@ def nsa_block_selection(
     block and the query's `select_local_blocks` most recent blocks are always selected; blocks with no key the
     base mask allows (future blocks, other documents) never are. The top-n choice carries no gradient: the
     compression branch learns its keys from the language-modeling loss through its own output, and the selection
-    follows.
+    follows. `query_positions` are the positions of the rows of `q` and `allowed`, all positions by default.
     """
-    batch, seq_len, num_q_heads, head_dim = q.shape
+    batch, num_queries, num_q_heads, head_dim = q.shape
+    seq_len = allowed.shape[-1]
     num_kv_heads = k_cmp.shape[2]
     groups = num_q_heads // num_kv_heads
     num_blocks = -(-seq_len // select_block)
     pad = num_blocks * select_block - seq_len
+    if query_positions is None:
+        query_positions = jnp.arange(num_queries)
 
-    q = jax.lax.stop_gradient(q).reshape(batch, seq_len, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
+    q = jax.lax.stop_gradient(q).reshape(batch, num_queries, num_kv_heads, groups, head_dim)
+    q = q * (1.0 / math.sqrt(head_dim))
     k_cmp = jax.lax.stop_gradient(k_cmp)
     cmp_allowed = compressed_token_allowed(allowed, compress_block=compress_block, compress_stride=compress_stride)
     _, p_cmp = _masked_attention(q, k_cmp, k_cmp, cmp_allowed[:, None])
@@ -437,12 +505,12 @@ def nsa_block_selection(
     )
     scores = jnp.einsum("bhgqc,cn->bhqn", p_cmp, jnp.asarray(overlap))
 
-    block_allowed = jnp.pad(allowed, ((0, 0), (0, 0), (0, pad))).reshape(batch, seq_len, num_blocks, select_block)
+    block_allowed = jnp.pad(allowed, ((0, 0), (0, 0), (0, pad))).reshape(batch, num_queries, num_blocks, select_block)
     block_allowed = block_allowed.any(axis=-1)[:, None, :, :]
-    own_block = (np.arange(seq_len) // select_block)[:, None]
-    blocks = np.arange(num_blocks)[None, :]
+    own_block = (query_positions // select_block)[:, None]
+    blocks = jnp.arange(num_blocks)[None, :]
     forced = (blocks == 0) | ((blocks <= own_block) & (blocks > own_block - select_local_blocks))
-    scores = jnp.where(jnp.asarray(forced), jnp.inf, scores)
+    scores = jnp.where(forced, jnp.inf, scores)
     scores = jnp.where(block_allowed, scores, -jnp.inf)
 
     # Take indices rather than thresholding at the k-th score so ties never select more than top-n blocks.
@@ -468,36 +536,43 @@ def _nsa_attention_math(
     select_top_n: int,
     select_local_blocks: int,
     window: int,
+    query_chunk: int | None,
 ) -> Float[Array, "B Q Hq D"]:
     batch, seq_len, num_q_heads, head_dim = q.shape
     num_kv_heads = k_slc.shape[2]
     groups = num_q_heads // num_kv_heads
     allowed = _materialize_allowed(mask, batch, seq_len)
 
-    q_grouped = q.reshape(batch, seq_len, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
-    cmp_allowed = compressed_token_allowed(allowed, compress_block=compress_block, compress_stride=compress_stride)
-    out_cmp, _ = _masked_attention(q_grouped, k_cmp, v_cmp, cmp_allowed[:, None])
+    def rows(q: jax.Array, allowed: jax.Array, gates: jax.Array, positions: jax.Array) -> jax.Array:
+        num_queries = q.shape[1]
+        q_grouped = q.reshape(batch, num_queries, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
+        cmp_allowed = compressed_token_allowed(allowed, compress_block=compress_block, compress_stride=compress_stride)
+        out_cmp, _ = _masked_attention(q_grouped, k_cmp, v_cmp, cmp_allowed[:, None])
 
-    selected = nsa_block_selection(
-        q,
-        k_cmp,
-        allowed,
-        compress_block=compress_block,
-        compress_stride=compress_stride,
-        select_block=select_block,
-        select_top_n=select_top_n,
-        select_local_blocks=select_local_blocks,
-    )
-    selected_keys = jnp.repeat(selected, select_block, axis=-1)[..., :seq_len]
-    out_slc, _ = _masked_attention(q_grouped, k_slc, v_slc, jnp.logical_and(allowed[:, None], selected_keys))
+        selected = nsa_block_selection(
+            q,
+            k_cmp,
+            allowed,
+            compress_block=compress_block,
+            compress_stride=compress_stride,
+            select_block=select_block,
+            select_top_n=select_top_n,
+            select_local_blocks=select_local_blocks,
+            query_positions=positions[0],
+        )
+        selected_keys = jnp.repeat(selected, select_block, axis=-1)[..., :seq_len]
+        out_slc, _ = _masked_attention(q_grouped, k_slc, v_slc, jnp.logical_and(allowed[:, None], selected_keys))
 
-    distance = np.arange(seq_len)[:, None] - np.arange(seq_len)[None, :]
-    in_window = jnp.asarray(distance < window)
-    out_win, _ = _masked_attention(q_grouped, k_win, v_win, jnp.logical_and(allowed, in_window)[:, None])
+        distance = positions[0][:, None] - jnp.arange(seq_len)[None, :]
+        in_window = distance < window
+        out_win, _ = _masked_attention(q_grouped, k_win, v_win, jnp.logical_and(allowed, in_window)[:, None])
 
-    gates = gates.reshape(batch, seq_len, num_kv_heads, groups, len(_BRANCHES)).astype(jnp.float32)
-    out = gates[..., 0:1] * out_cmp + gates[..., 1:2] * out_slc + gates[..., 2:3] * out_win
-    return out.reshape(batch, seq_len, num_q_heads, head_dim).astype(v_slc.dtype)
+        gates = gates.reshape(batch, num_queries, num_kv_heads, groups, len(_BRANCHES)).astype(jnp.float32)
+        out = gates[..., 0:1] * out_cmp + gates[..., 1:2] * out_slc + gates[..., 2:3] * out_win
+        return out.reshape(batch, num_queries, num_q_heads, head_dim).astype(v_slc.dtype)
+
+    # Positions carry a size-1 batch axis so that their query axis is axis 1, like the other row arguments.
+    return map_query_chunks(rows, query_chunk, q, allowed, gates, jnp.arange(seq_len)[None])
 
 
 def nsa_attention(
@@ -517,12 +592,14 @@ def nsa_attention(
     select_top_n: int,
     select_local_blocks: int,
     window: int,
+    query_chunk: int | None = None,
 ) -> Float[Array, "B Q Hq D"]:
     """Native Sparse Attention: `sum_c gates[..., c] * Attn_c` over the compression, selection and window branches.
 
     In RoPE layers `q`, `k_slc` and `k_win` carry RoPE; `k_cmp` and `v_cmp` come from `compress_kv`. The selection
-    and window branches each materialize the full `[Q, K]` logits and mask them, so this costs more than dense
-    reference attention; the sparsity is in the math only.
+    and window branches each materialize the `[Q, K]` logits and mask them, so this costs more than dense reference
+    attention; the sparsity is in the math only. `query_chunk` builds the logits that many queries at a time (see
+    `map_query_chunks`), which bounds the memory and changes no value.
     """
     if q.shape[1] != k_slc.shape[1]:
         raise ValueError("NSA attention is self-attention: q and k need the same sequence length")
@@ -534,6 +611,7 @@ def nsa_attention(
         select_top_n=select_top_n,
         select_local_blocks=select_local_blocks,
         window=window,
+        query_chunk=query_chunk,
     )
     out_sharding = named_sharding_of(q)
     if out_sharding is None:
@@ -601,9 +679,11 @@ class Block(eqx.Module):
         )
 
     @named_call
-    def __call__(self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array) -> Float[Array, "B S D"]:
+    def __call__(
+        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array, dense_attention: jax.Array | bool = False
+    ) -> Float[Array, "B S D"]:
         x = trace_backward_activation(x, "resid_in")
-        x = x + self.attn(self.rms_attn(x), mask)
+        x = x + self.attn(self.rms_attn(x), mask, dense_attention)
         x = trace_backward_activation(x, "resid_post_attn")
         x = x + self.mlp(self.rms_mlp(x))
         return trace_backward_activation(x, "resid_out")
@@ -638,7 +718,9 @@ class Transformer(eqx.Module):
         self,
         token_ids: Int[Array, "B S"],
         mask: AttentionMask | jax.Array | None = None,
+        dense_attention: jax.Array | bool = False,
     ) -> Float[Array, "B S D"]:
+        """Return the final hidden states. `dense_attention` is the dense warmup of the NSA layers."""
         if mask is None:
             mask = AttentionMask.causal()
 
@@ -648,7 +730,7 @@ class Transformer(eqx.Module):
         for i, block in enumerate(self.blocks):
             with jax.named_scope(f"block_{i}"):
                 block_fn = block if is_backward_flow_active() else eqx.filter_checkpoint(block)
-                hidden = block_fn(hidden, mask)
+                hidden = block_fn(hidden, mask, dense_attention)
         with jax.named_scope("final_norm"):
             hidden = self.final_norm(hidden)
             return log_backward_activation(hidden)
@@ -672,9 +754,10 @@ class Transformer(eqx.Module):
         logsumexp_weight: float | None = None,
         loss_dtype: jnp.dtype = jnp.float32,
         loss_implementation: str | tuple[str, ...] | None = None,
+        dense_attention: jax.Array | bool = False,
     ) -> jax.Array:
-        """Compute next-token cross-entropy loss for a batch."""
-        hidden = self(token_ids, mask=mask)
+        """Compute next-token cross-entropy loss for a batch. `dense_attention` is the dense warmup."""
+        hidden = self(token_ids, mask=mask, dense_attention=dense_attention)
         labels = jnp.pad(token_ids[:, 1:], ((0, 0), (0, 1))).astype(jnp.int32)
         if loss_weight is not None:
             loss_weight = loss_weight.astype(loss_dtype)
@@ -727,7 +810,10 @@ __all__ = [
     "compress_kv",
     "compressed_token_allowed",
     "debug_mesh_and_token_pspec",
+    "dense_warmup_switch",
+    "map_query_chunks",
     "nsa_attention",
     "nsa_block_selection",
+    "pin_like",
     "sliding_window_mask",
 ]
