@@ -41,6 +41,15 @@ class LayerMode(StrEnum):
     SLIDING_WINDOW = "sliding_window"
 
 
+class BlockSelection(StrEnum):
+    """Which query heads share one routed set of KV blocks."""
+
+    KV_GROUP = "kv_group"
+    """The query heads of a GQA group sum their block scores and share one selection."""
+    QUERY_HEAD = "query_head"
+    """Every query head selects its own blocks, as MoBA does."""
+
+
 @dataclass(frozen=True)
 class GrugModelConfig:
     """Hyperparameters for the Grug Llama-style transformer."""
@@ -58,9 +67,11 @@ class GrugModelConfig:
     rope: RotaryConfig = dataclasses.field(default_factory=RotaryConfig)
     # Routed KV: the key sequence is cut into blocks of `kv_block_size` tokens, and each query attends only to the
     # `kv_top_k` blocks its router picks (its own block always among them). With kv_top_k * kv_block_size >= the
-    # sequence length this is exactly dense causal attention.
+    # sequence length this is exactly dense causal attention. `kv_block_selection` sets whether the query heads of a
+    # GQA group share one selection or, as in MoBA, each query head selects its own blocks.
     kv_block_size: int = 128
     kv_top_k: int = 4
+    kv_block_selection: BlockSelection = BlockSelection.KV_GROUP
     # Interleaved local and global layers, one letter per layer. "L": RoPE and causal attention over the last
     # `sliding_window` keys. "G": no positional encoding (NoPE) and routed KV attention over the whole prefix, or
     # dense causal attention if not `route_global`. None makes every layer a RoPE routed KV layer.
@@ -147,7 +158,15 @@ class CausalSelfAttention(eqx.Module):
         elif mode == LayerMode.DENSE:
             attn_out = attention(q, k, v, mask)
         else:
-            attn_out = routed_kv_attention(q, k, v, mask, block_size=cfg.kv_block_size, top_k=cfg.kv_top_k)
+            attn_out = routed_kv_attention(
+                q,
+                k,
+                v,
+                mask,
+                block_size=cfg.kv_block_size,
+                top_k=cfg.kv_top_k,
+                selection=cfg.kv_block_selection,
+            )
         attn_out = rearrange(attn_out, "... n d -> ... (n d)")
         return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
 
@@ -167,15 +186,17 @@ def routed_block_selection(
     *,
     block_size: int,
     top_k: int,
-) -> Bool[Array, "B Hkv Q N"]:
+    selection: BlockSelection,
+) -> Bool[Array, "B Hkv G Q N"]:
     """Route each query to its `top_k` KV blocks, like an MoE router picks experts.
 
     A block's router score for a query is `q . mean(k over the block)`, which is the mean attention logit over the
     block. Scoring with the RoPE'd q and k keeps relative position in the score. The query's own block is always
     selected, and blocks with no key `allowed` for the query (future blocks, other documents) are never selected.
-    The query heads of a KV group sum their scores so the group shares one selection, and so one set of KV blocks
-    is read for it. The selection is a hard top-k with no gradient; q and k still learn from the language-modeling
-    loss through the attention over the selected blocks.
+    With `BlockSelection.KV_GROUP` the query heads of a KV group sum their scores and share one selection (G is 1),
+    so one set of KV blocks is read for the group; with `BlockSelection.QUERY_HEAD` each query head selects on its
+    own (G is the group size). The selection is a hard top-k with no gradient; q and k still learn from the
+    language-modeling loss through the attention over the selected blocks.
     """
     batch, seq_len, num_kv_heads, head_dim = k.shape
     groups = q.shape[2] // num_kv_heads
@@ -189,18 +210,23 @@ def routed_block_selection(
     )
     block_sizes = jnp.minimum(seq_len - jnp.arange(num_blocks) * block_size, block_size)
     block_keys = block_sums.sum(axis=2) / block_sizes[None, :, None, None]
-    scores = jnp.einsum("bqhgd,bnhd->bhqn", q, block_keys)
+    scores = jnp.einsum("bqhgd,bnhd->bhgqn", q, block_keys)
+    if selection == BlockSelection.KV_GROUP:
+        scores = scores.sum(axis=2, keepdims=True)
 
     block_allowed = jnp.pad(allowed, ((0, 0), (0, 0), (0, pad))).reshape(batch, seq_len, num_blocks, block_size)
-    block_allowed = block_allowed.any(axis=-1)[:, None, :, :]
+    block_allowed = block_allowed.any(axis=-1)[:, None, None, :, :]
     # The own block's mean key includes keys after the query. Forcing its selection keeps that future
     # information out of the ranking of the other blocks.
     own_block = (jnp.arange(seq_len) // block_size)[:, None] == jnp.arange(num_blocks)[None, :]
     scores = jnp.where(own_block, jnp.inf, scores)
     scores = jnp.where(block_allowed, scores, -jnp.inf)
 
-    kth_score = jax.lax.top_k(scores, min(top_k, num_blocks))[0][..., -1:]
-    return jnp.logical_and(scores >= kth_score, block_allowed)
+    # Select by index, so ties still give exactly top_k blocks. A query with fewer than top_k allowed blocks also
+    # draws disallowed ones here; the `block_allowed` mask drops them.
+    top_blocks = jax.lax.top_k(scores, min(top_k, num_blocks))[1]
+    selected = (top_blocks[..., None] == jnp.arange(num_blocks)).any(axis=-2)
+    return jnp.logical_and(selected, block_allowed)
 
 
 def _routed_kv_attention_math(
@@ -211,6 +237,7 @@ def _routed_kv_attention_math(
     *,
     block_size: int,
     top_k: int,
+    selection: BlockSelection,
 ) -> Float[Array, "B Q Hq D"]:
     batch, seq_len, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[2]
@@ -223,14 +250,15 @@ def _routed_kv_attention_math(
         raise ValueError("routed KV attention needs a boolean mask, not an additive bias")
     allowed = jnp.broadcast_to(allowed, (batch, seq_len, seq_len))
 
-    selected = routed_block_selection(q, k, allowed, block_size=block_size, top_k=top_k)
+    selected = routed_block_selection(q, k, allowed, block_size=block_size, top_k=top_k, selection=selection)
     selected_keys = jnp.repeat(selected, block_size, axis=-1)[..., :seq_len]
-    keep = jnp.logical_and(allowed[:, None, :, :], selected_keys)
+    keep = jnp.logical_and(allowed[:, None, None, :, :], selected_keys)
 
-    # The softmax runs over the selected keys only, so the attention weights are renormalized over them.
+    # One softmax over the union of the selected keys. MoBA computes the own block and the routed blocks separately
+    # and merges them with an online softmax, which is the same result.
     q = q.reshape(batch, seq_len, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
     logits = jnp.einsum("bqhgd,bkhd->bhgqk", q, k, preferred_element_type=jnp.float32)
-    logits = jnp.where(keep[:, :, None, :, :], logits, _MASKED_LOGIT)
+    logits = jnp.where(keep, logits, _MASKED_LOGIT)
     weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
     out = jnp.einsum("bhgqk,bkhd->bqhgd", weights, v)
     return out.reshape(batch, seq_len, num_q_heads, head_dim).astype(v.dtype)
@@ -244,6 +272,7 @@ def routed_kv_attention(
     *,
     block_size: int,
     top_k: int,
+    selection: BlockSelection,
 ) -> Float[Array, "B Q Hq D"]:
     """Causal attention where each query sees only the KV blocks it is routed to.
 
@@ -252,7 +281,7 @@ def routed_kv_attention(
     """
     if q.shape[1] != k.shape[1]:
         raise ValueError("routed KV attention is self-attention: q and k need the same sequence length")
-    fn = functools.partial(_routed_kv_attention_math, block_size=block_size, top_k=top_k)
+    fn = functools.partial(_routed_kv_attention_math, block_size=block_size, top_k=top_k, selection=selection)
     out_sharding = named_sharding_of(q)
     if out_sharding is None:
         return fn(q, k, v, mask)
@@ -437,6 +466,7 @@ def debug_mesh_and_token_pspec(num_devices: int, model_axis_size: int = 1) -> tu
 __all__ = [
     "MLP",
     "Block",
+    "BlockSelection",
     "CausalSelfAttention",
     "GrugModelConfig",
     "LayerMode",
