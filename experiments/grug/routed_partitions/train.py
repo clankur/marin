@@ -51,6 +51,7 @@ from levanter.utils.logging import LoadingTimeTrackerIterator
 from experiments.grug.checkpointing import init_weights_only_from_checkpoint, restore_grug_state_from_checkpoint
 from experiments.grug.dispatch import dispatch_grug_training_run
 from experiments.grug.preemption import GracefulPreemption
+from experiments.grug.recall_eval import build_recall_evaluator, cb_recall_evaluate
 from experiments.grug.routed_partitions.model import GrugModelConfig, Transformer, update_centroids
 from experiments.grug.sharding_dump import dump_grug_state_sharding_run_artifact
 
@@ -88,6 +89,8 @@ class GrugEvalConfig:
     eval_current: bool = True
     eval_ema: bool = True
     compute_bpb: bool = True
+    # Batches of `eval_batch_size` the recall-position eval reads (see experiments/grug/recall_eval.py); 0 disables it.
+    recall_eval_batches: int = 8
 
 
 @dataclass(frozen=True)
@@ -544,6 +547,21 @@ def _run_grug_local(config: GrugRunConfig) -> None:
                     ),
                     every=interval,
                 )
+            recall_evaluator = build_recall_evaluator(
+                tagged_eval_sets=config.data.raw_tagged_eval_sets(Axis("position", config.model.max_seq_len)),
+                num_batches=eval_cfg.recall_eval_batches,
+                batch_size=eval_cfg.eval_batch_size,
+                max_examples_per_dataset=(
+                    None if eval_cfg.max_eval_batches is None else eval_cfg.max_eval_batches * eval_cfg.eval_batch_size
+                ),
+                mesh=mesh,
+                batch_axis_resource=eval_cfg.eval_batch_pspec[0],
+                hidden_fn=lambda model, batch: model(batch.tokens, mask=batch.attn_mask)[0],
+                lm_head_fn=lambda model: model.output_proj,
+                vocab_size=config.model.vocab_size,
+            )
+            if recall_evaluator is not None and interval is not None and interval > 0 and eval_cfg.eval_current:
+                state_callbacks.add_hook(cb_recall_evaluate(recall_evaluator, prefix=eval_cfg.prefix), every=interval)
 
         last_loss: float | jax.Array = 0.0
         last_step_duration = 0.0
