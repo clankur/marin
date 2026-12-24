@@ -7,6 +7,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any, TypeVar
 
 import equinox as eqx
 import jax
@@ -30,6 +31,7 @@ from levanter.kernels.pallas.autotune_utils import named_sharding_of
 
 # Fill for masked attention logits; finite so a fully masked (padding) row still softmaxes without NaNs.
 _MASKED_LOGIT = -1e9
+T = TypeVar("T")
 
 
 class LayerMode(StrEnum):
@@ -72,6 +74,12 @@ class GrugModelConfig:
     kv_block_size: int = 128
     kv_top_k: int = 4
     kv_block_selection: BlockSelection = BlockSelection.KV_GROUP
+    # Training steps at the start during which routed layers run dense causal attention, the same `attention` call
+    # as a dense G layer, on the same q, k and v. Only the training step applies it; evaluation always routes.
+    dense_warmup_steps: int = 0
+    # Routed layers build their [Q, K] logits for this many queries at a time, under remat, to bound activation
+    # memory; None builds them for the whole sequence at once. The output is the same either way.
+    attention_query_chunk: int | None = None
     # Interleaved local and global layers, one letter per layer. "L": RoPE and causal attention over the last
     # `sliding_window` keys. "G": no positional encoding (NoPE) and routed KV attention over the whole prefix, or
     # dense causal attention if not `route_global`. None makes every layer a RoPE routed KV layer.
@@ -91,6 +99,10 @@ class GrugModelConfig:
             raise ValueError(f"kv_block_size must be positive, got {self.kv_block_size}")
         if self.kv_top_k <= 0:
             raise ValueError(f"kv_top_k must be positive, got {self.kv_top_k}")
+        if self.dense_warmup_steps < 0:
+            raise ValueError(f"dense_warmup_steps must be non-negative, got {self.dense_warmup_steps}")
+        if self.attention_query_chunk is not None and self.attention_query_chunk <= 0:
+            raise ValueError(f"attention_query_chunk must be positive, got {self.attention_query_chunk}")
         if self.num_heads % self.num_kv_heads != 0:
             raise ValueError("num_heads must be divisible by num_kv_heads for grouped-query attention")
         if self.vocab_size <= 0:
@@ -142,7 +154,10 @@ class CausalSelfAttention(eqx.Module):
 
     @trace_grads
     @named_call
-    def __call__(self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array) -> Float[Array, "B S D"]:
+    def __call__(
+        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array, dense_attention: jax.Array | bool = False
+    ) -> Float[Array, "B S D"]:
+        """`dense_attention` (the dense warmup) makes a routed layer run dense causal attention instead."""
         cfg = self.cfg
         head_dim = cfg.inferred_head_dim
         seq_len = x.shape[1]
@@ -158,17 +173,64 @@ class CausalSelfAttention(eqx.Module):
         elif mode == LayerMode.DENSE:
             attn_out = attention(q, k, v, mask)
         else:
-            attn_out = routed_kv_attention(
-                q,
-                k,
-                v,
-                mask,
-                block_size=cfg.kv_block_size,
-                top_k=cfg.kv_top_k,
-                selection=cfg.kv_block_selection,
+            attn_out = dense_warmup_switch(
+                dense_attention,
+                lambda: pin_like(attention(q, k, v, mask), q),
+                lambda: routed_kv_attention(
+                    q,
+                    k,
+                    v,
+                    mask,
+                    block_size=cfg.kv_block_size,
+                    top_k=cfg.kv_top_k,
+                    selection=cfg.kv_block_selection,
+                    query_chunk=cfg.attention_query_chunk,
+                ),
             )
         attn_out = rearrange(attn_out, "... n d -> ... (n d)")
         return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
+
+
+def dense_warmup_switch(dense_attention: jax.Array | bool, dense_fn: Callable[[], T], sparse_fn: Callable[[], T]) -> T:
+    """Run `dense_fn` during the dense warmup and `sparse_fn` after it.
+
+    A Python bool picks the branch at trace time, so evaluation and runs without a warmup trace the sparse path
+    alone. The training step passes a traced flag, and `lax.cond` runs one branch per step.
+    """
+    if isinstance(dense_attention, bool):
+        return dense_fn() if dense_attention else sparse_fn()
+    return jax.lax.cond(dense_attention, dense_fn, sparse_fn)
+
+
+def pin_like(x: jax.Array, like: jax.Array) -> jax.Array:
+    """Give `x` the layout of `like`, so that the dense branch returns the type the sparse branch does."""
+    sharding = named_sharding_of(like)
+    return x if sharding is None else reshard(x, sharding)
+
+
+def map_query_chunks(fn: Callable[..., Any], chunk: int | None, *row_args: jax.Array) -> Any:
+    """`fn(*row_args)`, computed `chunk` queries at a time.
+
+    Every array in `row_args` and in the output has the query axis at position 1.
+    Chunks run one after another under `lax.map`, each under remat, so the backward pass also holds one chunk's
+    intermediates at a time. Each query's output depends only on its own row, so this changes no value.
+    """
+    seq_len = row_args[0].shape[1]
+    if chunk is None or chunk >= seq_len:
+        return fn(*row_args)
+    if seq_len % chunk != 0:
+        raise ValueError(f"the sequence length {seq_len} is not a multiple of the query chunk {chunk}")
+    num_chunks = seq_len // chunk
+
+    def split(x: jax.Array) -> jax.Array:
+        return jnp.moveaxis(x.reshape(x.shape[0], num_chunks, chunk, *x.shape[2:]), 1, 0)
+
+    def merge(y: jax.Array) -> jax.Array:
+        y = jnp.moveaxis(y, 0, 1)
+        return y.reshape(y.shape[0], seq_len, *y.shape[3:])
+
+    chunks = jax.lax.map(jax.checkpoint(lambda args: fn(*args)), tuple(split(x) for x in row_args))
+    return jax.tree.map(merge, chunks)
 
 
 def sliding_window_mask(mask: AttentionMask | jax.Array, window: int) -> AttentionMask | jax.Array:
@@ -187,6 +249,7 @@ def routed_block_selection(
     block_size: int,
     top_k: int,
     selection: BlockSelection,
+    query_positions: Int[Array, " Q"] | None = None,
 ) -> Bool[Array, "B Hkv G Q N"]:
     """Route each query to its `top_k` KV blocks, like an MoE router picks experts.
 
@@ -196,14 +259,18 @@ def routed_block_selection(
     With `BlockSelection.KV_GROUP` the query heads of a KV group sum their scores and share one selection (G is 1),
     so one set of KV blocks is read for the group; with `BlockSelection.QUERY_HEAD` each query head selects on its
     own (G is the group size). The selection is a hard top-k with no gradient; q and k still learn from the
-    language-modeling loss through the attention over the selected blocks.
+    language-modeling loss through the attention over the selected blocks. `query_positions` are the positions of
+    the rows of `q` and `allowed`, all positions by default.
     """
     batch, seq_len, num_kv_heads, head_dim = k.shape
+    num_queries = q.shape[1]
     groups = q.shape[2] // num_kv_heads
+    if query_positions is None:
+        query_positions = jnp.arange(num_queries)
     num_blocks = -(-seq_len // block_size)
     pad = num_blocks * block_size - seq_len
 
-    q = jax.lax.stop_gradient(q).astype(jnp.float32).reshape(batch, seq_len, num_kv_heads, groups, head_dim)
+    q = jax.lax.stop_gradient(q).astype(jnp.float32).reshape(batch, num_queries, num_kv_heads, groups, head_dim)
     k = jax.lax.stop_gradient(k).astype(jnp.float32)
     block_sums = jnp.pad(k, ((0, 0), (0, pad), (0, 0), (0, 0))).reshape(
         batch, num_blocks, block_size, num_kv_heads, head_dim
@@ -214,11 +281,11 @@ def routed_block_selection(
     if selection == BlockSelection.KV_GROUP:
         scores = scores.sum(axis=2, keepdims=True)
 
-    block_allowed = jnp.pad(allowed, ((0, 0), (0, 0), (0, pad))).reshape(batch, seq_len, num_blocks, block_size)
+    block_allowed = jnp.pad(allowed, ((0, 0), (0, 0), (0, pad))).reshape(batch, num_queries, num_blocks, block_size)
     block_allowed = block_allowed.any(axis=-1)[:, None, None, :, :]
     # The own block's mean key includes keys after the query. Forcing its selection keeps that future
     # information out of the ranking of the other blocks.
-    own_block = (jnp.arange(seq_len) // block_size)[:, None] == jnp.arange(num_blocks)[None, :]
+    own_block = (query_positions // block_size)[:, None] == jnp.arange(num_blocks)[None, :]
     scores = jnp.where(own_block, jnp.inf, scores)
     scores = jnp.where(block_allowed, scores, -jnp.inf)
 
@@ -238,6 +305,7 @@ def _routed_kv_attention_math(
     block_size: int,
     top_k: int,
     selection: BlockSelection,
+    query_chunk: int | None,
 ) -> Float[Array, "B Q Hq D"]:
     batch, seq_len, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[2]
@@ -248,20 +316,29 @@ def _routed_kv_attention_math(
         allowed = jnp.ones((seq_len, seq_len), dtype=jnp.bool_)
     if allowed.dtype != jnp.bool_:
         raise ValueError("routed KV attention needs a boolean mask, not an additive bias")
-    allowed = jnp.broadcast_to(allowed, (batch, seq_len, seq_len))
+    if allowed.ndim == 2:
+        allowed = allowed[None]
 
-    selected = routed_block_selection(q, k, allowed, block_size=block_size, top_k=top_k, selection=selection)
-    selected_keys = jnp.repeat(selected, block_size, axis=-1)[..., :seq_len]
-    keep = jnp.logical_and(allowed[:, None, None, :, :], selected_keys)
+    def rows(q: jax.Array, allowed: jax.Array, positions: jax.Array) -> jax.Array:
+        num_queries = q.shape[1]
+        allowed = jnp.broadcast_to(allowed, (batch, num_queries, seq_len))
+        selected = routed_block_selection(
+            q, k, allowed, block_size=block_size, top_k=top_k, selection=selection, query_positions=positions[0]
+        )
+        selected_keys = jnp.repeat(selected, block_size, axis=-1)[..., :seq_len]
+        keep = jnp.logical_and(allowed[:, None, None, :, :], selected_keys)
 
-    # One softmax over the union of the selected keys. MoBA computes the own block and the routed blocks separately
-    # and merges them with an online softmax, which is the same result.
-    q = q.reshape(batch, seq_len, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
-    logits = jnp.einsum("bqhgd,bkhd->bhgqk", q, k, preferred_element_type=jnp.float32)
-    logits = jnp.where(keep, logits, _MASKED_LOGIT)
-    weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
-    out = jnp.einsum("bhgqk,bkhd->bqhgd", weights, v)
-    return out.reshape(batch, seq_len, num_q_heads, head_dim).astype(v.dtype)
+        # One softmax over the union of the selected keys. MoBA computes the own block and the routed blocks
+        # separately and merges them with an online softmax, which is the same result.
+        q = q.reshape(batch, num_queries, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
+        logits = jnp.einsum("bqhgd,bkhd->bhgqk", q, k, preferred_element_type=jnp.float32)
+        logits = jnp.where(keep, logits, _MASKED_LOGIT)
+        weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
+        out = jnp.einsum("bhgqk,bkhd->bqhgd", weights, v)
+        return out.reshape(batch, num_queries, num_q_heads, head_dim).astype(v.dtype)
+
+    # Positions carry a size-1 batch axis so that their query axis is axis 1, like the other row arguments.
+    return map_query_chunks(rows, query_chunk, q, allowed, jnp.arange(seq_len)[None])
 
 
 def routed_kv_attention(
@@ -273,15 +350,19 @@ def routed_kv_attention(
     block_size: int,
     top_k: int,
     selection: BlockSelection,
+    query_chunk: int | None = None,
 ) -> Float[Array, "B Q Hq D"]:
     """Causal attention where each query sees only the KV blocks it is routed to.
 
-    This materializes the full [Q, K] logits, so it costs as much as dense reference attention. The sparsity is in
-    the math only; turning it into a compute and KV-read saving needs a block-sparse kernel.
+    This materializes the [Q, K] logits, so it costs as much as dense reference attention. The sparsity is in the
+    math only; turning it into a compute and KV-read saving needs a block-sparse kernel. `query_chunk` builds the
+    logits that many queries at a time (see `map_query_chunks`), which bounds the memory and changes no value.
     """
     if q.shape[1] != k.shape[1]:
         raise ValueError("routed KV attention is self-attention: q and k need the same sequence length")
-    fn = functools.partial(_routed_kv_attention_math, block_size=block_size, top_k=top_k, selection=selection)
+    fn = functools.partial(
+        _routed_kv_attention_math, block_size=block_size, top_k=top_k, selection=selection, query_chunk=query_chunk
+    )
     out_sharding = named_sharding_of(q)
     if out_sharding is None:
         return fn(q, k, v, mask)
@@ -348,9 +429,11 @@ class Block(eqx.Module):
         )
 
     @named_call
-    def __call__(self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array) -> Float[Array, "B S D"]:
+    def __call__(
+        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array, dense_attention: jax.Array | bool = False
+    ) -> Float[Array, "B S D"]:
         x = trace_backward_activation(x, "resid_in")
-        x = x + self.attn(self.rms_attn(x), mask)
+        x = x + self.attn(self.rms_attn(x), mask, dense_attention)
         x = trace_backward_activation(x, "resid_post_attn")
         x = x + self.mlp(self.rms_mlp(x))
         return trace_backward_activation(x, "resid_out")
@@ -385,7 +468,9 @@ class Transformer(eqx.Module):
         self,
         token_ids: Int[Array, "B S"],
         mask: AttentionMask | jax.Array | None = None,
+        dense_attention: jax.Array | bool = False,
     ) -> Float[Array, "B S D"]:
+        """Return the final hidden states. `dense_attention` is the dense warmup of the routed layers."""
         if mask is None:
             mask = AttentionMask.causal()
 
@@ -395,7 +480,7 @@ class Transformer(eqx.Module):
         for i, block in enumerate(self.blocks):
             with jax.named_scope(f"block_{i}"):
                 block_fn = block if is_backward_flow_active() else eqx.filter_checkpoint(block)
-                hidden = block_fn(hidden, mask)
+                hidden = block_fn(hidden, mask, dense_attention)
         with jax.named_scope("final_norm"):
             hidden = self.final_norm(hidden)
             return log_backward_activation(hidden)
@@ -419,9 +504,10 @@ class Transformer(eqx.Module):
         logsumexp_weight: float | None = None,
         loss_dtype: jnp.dtype = jnp.float32,
         loss_implementation: str | tuple[str, ...] | None = None,
+        dense_attention: jax.Array | bool = False,
     ) -> jax.Array:
-        """Compute next-token cross-entropy loss for a batch."""
-        hidden = self(token_ids, mask=mask)
+        """Compute next-token cross-entropy loss for a batch. `dense_attention` is the dense warmup."""
+        hidden = self(token_ids, mask=mask, dense_attention=dense_attention)
         labels = jnp.pad(token_ids[:, 1:], ((0, 0), (0, 1))).astype(jnp.int32)
         if loss_weight is not None:
             loss_weight = loss_weight.astype(loss_dtype)
@@ -473,6 +559,9 @@ __all__ = [
     "RMSNorm",
     "Transformer",
     "debug_mesh_and_token_pspec",
+    "dense_warmup_switch",
+    "map_query_chunks",
+    "pin_like",
     "routed_block_selection",
     "routed_kv_attention",
     "sliding_window_mask",
