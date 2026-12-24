@@ -6,8 +6,11 @@ import dataclasses
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import jmp
 import numpy as np
 import optax
+import pytest
+from levanter.data.text.examples import GrugLmExample
 from levanter.grug.attention import AttentionMask, reference_attention
 from levanter.grug.sharding import compact_grug_mesh
 
@@ -17,6 +20,7 @@ from experiments.grug.routed_kv.model import (
     routed_block_selection,
     routed_kv_attention,
 )
+from experiments.grug.routed_kv.train import _make_train_step, initial_state
 
 BATCH = 2
 SEQ_LEN = 16
@@ -179,10 +183,12 @@ def test_dense_global_layer_is_causal_attention_without_rope():
     np.testing.assert_allclose(out, expected.reshape(2, 16, -1) @ np.asarray(attn.w_o), rtol=1e-5, atol=1e-6)
 
 
-def test_layered_model_does_not_read_future_tokens():
+@pytest.mark.parametrize("query_chunk", [None, 8])
+def test_layered_model_does_not_read_future_tokens(query_chunk: int | None):
     tokens = jax.random.randint(jax.random.key(1), (2, 32), 0, _LAYERED_CONFIG.vocab_size)
+    config = dataclasses.replace(_LAYERED_CONFIG, attention_query_chunk=query_chunk)
     with jax.set_mesh(compact_grug_mesh()):
-        model = Transformer.init(_LAYERED_CONFIG, key=jax.random.key(0))
+        model = Transformer.init(config, key=jax.random.key(0))
         logits = eqx.filter_jit(lambda m, t: m.logits(t))
         base = logits(model, tokens)
         for position in (0, 5, 17, 30):
@@ -191,3 +197,99 @@ def test_layered_model_does_not_read_future_tokens():
             out = logits(model, perturbed)
             np.testing.assert_array_equal(out[:, : position + 1], base[:, : position + 1])
             assert not np.array_equal(out[:, position + 1 :], base[:, position + 1 :])
+
+
+def _mask(segmented: bool) -> AttentionMask:
+    """Causal, or causal over two packed documents per row whose boundaries differ between the rows."""
+    if not segmented:
+        return AttentionMask.causal()
+    segment_ids = jnp.array([[0] * 6 + [1] * 10, [0] * 11 + [1] * 5], dtype=jnp.int32)
+    return AttentionMask.causal().with_segment_ids(segment_ids)
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+@pytest.mark.parametrize("chunk", [4, 8])
+def test_query_chunks_give_the_same_output_and_gradients(chunk: int, segmented: bool):
+    q, k, v = _qkv()
+    mask = _mask(segmented)
+
+    def loss(q, k, v, query_chunk):
+        out = routed_kv_attention(q, k, v, mask, block_size=4, top_k=2, query_chunk=query_chunk)
+        return jnp.sum(jnp.sin(out)), out
+
+    (_, whole), whole_grads = jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True)(q, k, v, None)
+    (_, chunked), chunked_grads = jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True)(q, k, v, chunk)
+    np.testing.assert_allclose(chunked, whole, rtol=1e-6, atol=1e-6)
+    for chunked_grad, whole_grad in zip(chunked_grads, whole_grads, strict=True):
+        np.testing.assert_allclose(chunked_grad, whole_grad, rtol=1e-5, atol=1e-6)
+
+
+def test_chunked_model_has_the_same_loss_and_gradients():
+    tokens = jax.random.randint(jax.random.key(1), (2, 32), 0, _LAYERED_CONFIG.vocab_size)
+    weights = jnp.ones_like(tokens, dtype=jnp.float32)
+    chunked_config = dataclasses.replace(_LAYERED_CONFIG, attention_query_chunk=8)
+    with jax.set_mesh(compact_grug_mesh()):
+        results = []
+        for config in (_LAYERED_CONFIG, chunked_config):
+            model = Transformer.init(config, key=jax.random.key(0))
+            results.append(
+                eqx.filter_jit(eqx.filter_value_and_grad(lambda m: m.next_token_loss(tokens, weights)))(model)
+            )
+    (loss, grads), (chunked_loss, chunked_grads) = results
+    np.testing.assert_allclose(chunked_loss, loss, rtol=1e-6)
+    for chunked_grad, grad in zip(jax.tree.leaves(chunked_grads), jax.tree.leaves(grads), strict=True):
+        np.testing.assert_allclose(chunked_grad, grad, rtol=1e-4, atol=1e-7)
+
+
+def test_global_layer_runs_dense_attention_during_the_warmup():
+    # A routed G layer and a dense G layer built from the same key have the same weights. In the warmup the routed
+    # layer must give the dense layer's output exactly; after it, the routed output.
+    x = jax.random.normal(jax.random.key(2), (2, 16, _LAYERED_CONFIG.hidden_dim))
+    mask = AttentionMask.causal()
+    with jax.set_mesh(compact_grug_mesh()):
+        routed = Transformer.init(dataclasses.replace(_LAYERED_CONFIG, attention_query_chunk=8), key=jax.random.key(0))
+        dense = Transformer.init(dataclasses.replace(_LAYERED_CONFIG, route_global=False), key=jax.random.key(0))
+        run = eqx.filter_jit(lambda attn, x, flag: attn(x, mask, flag))
+        warmup = run(routed.blocks[1].attn, x, jnp.asarray(True))
+        after = run(routed.blocks[1].attn, x, jnp.asarray(False))
+        dense_out = run(dense.blocks[1].attn, x, False)
+        routed_out = run(routed.blocks[1].attn, x, False)
+    np.testing.assert_array_equal(warmup, dense_out)
+    np.testing.assert_array_equal(after, routed_out)
+    assert not np.allclose(routed_out, dense_out)
+
+
+def test_train_step_is_the_dense_arm_during_the_warmup():
+    batch = GrugLmExample(
+        tokens=jnp.tile(jnp.arange(1, 13, dtype=jnp.int32), 6)[:64].reshape(2, 32),
+        loss_weight=jnp.ones((2, 32), dtype=jnp.float32),
+        attn_mask=AttentionMask.causal(),
+    )
+    warmup_config = dataclasses.replace(_LAYERED_CONFIG, dense_warmup_steps=2, attention_query_chunk=8)
+    dense_config = dataclasses.replace(_LAYERED_CONFIG, route_global=False)
+    optimizer = optax.adam(1e-2)
+    mp = jmp.get_policy("f32")
+    train_step = _make_train_step(optimizer, mp, z_loss_weight=0.0, ema_beta=None)
+    with jax.set_mesh(compact_grug_mesh()):
+        state = initial_state(warmup_config, optimizer=optimizer, mp=mp, key=jax.random.PRNGKey(0), ema_beta=None)
+        dense = initial_state(dense_config, optimizer=optimizer, mp=mp, key=jax.random.PRNGKey(0), ema_beta=None)
+        for _ in range(2):
+            state, metrics, _ = train_step(state, batch)
+            dense, dense_metrics, _ = train_step(dense, batch)
+            assert float(metrics["train/loss"]) == float(dense_metrics["train/loss"])
+        for leaf, dense_leaf in zip(jax.tree.leaves(state.params), jax.tree.leaves(dense.params), strict=True):
+            np.testing.assert_array_equal(leaf, dense_leaf)
+        # Step 2 is past the warmup: the loss is the routed model's.
+        routed_loss = float(
+            eqx.filter_jit(lambda m: m.next_token_loss(batch.tokens, batch.loss_weight, mask=batch.attn_mask))(
+                state.params
+            )
+        )
+        dense_loss = float(
+            eqx.filter_jit(lambda m: m.next_token_loss(batch.tokens, batch.loss_weight, mask=batch.attn_mask))(
+                dense.params
+            )
+        )
+        state, metrics, _ = train_step(state, batch)
+    np.testing.assert_allclose(float(metrics["train/loss"]), routed_loss, rtol=1e-6)
+    assert routed_loss != dense_loss

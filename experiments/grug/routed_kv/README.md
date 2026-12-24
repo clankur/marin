@@ -19,7 +19,7 @@ group sum their scores and share one selection, so a group reads one set of KV b
 - The router has no parameters and no auxiliary loss. The top-k choice carries no gradient, but q and k learn from
   the language-modeling loss through the attention over the selected blocks, and the router scores with that same q
   and k.
-- Routing is hard from step 0, so training and evaluation see the same attention.
+- Routing is hard: training past the dense warmup and evaluation see the same attention.
 - In RoPE layers, scores use the RoPE'd q and k, so relative position is part of the score.
 - A query's own block is always selected. Its mean key includes keys after the query, and keeping it out of the
   ranking keeps that future information out of the choice of the other blocks.
@@ -33,9 +33,17 @@ over the last `sliding_window` keys. `G` layers use no positional encoding (NoPE
 whole prefix, or dense causal attention with `route_global=False`. Without `layer_pattern`, every layer is a RoPE
 routed layer.
 
-The launch routes the G layers of `LGLGLG` with blocks of 128 and `kv_top_k=5`. At 4096 tokens a query at position
+The launch routes the G layers of `LGLGLGLGLGLG` with blocks of 128 and `kv_top_k=5`. At 4096 tokens a query at position
 `i` reads its own block up to itself plus `min(4, i // 128)` earlier blocks: 536.5 keys on average and 640 at the end
 of the sequence. Each query also scores the mean key of every earlier block.
+
+## Dense warmup
+
+For the first `dense_warmup_steps` training steps, routed G layers run dense causal attention instead: the same
+`attention` call a dense G layer makes, on the same q, k and v. A run with a warmup therefore starts exactly as the
+dense arm does. The train step switches with `lax.cond` on the step count; evaluation always routes, whatever the
+step. With `dense_warmup_steps=0` the step traces the routed path alone, as before. The launch warms up for 500 of
+its 2000 steps, like every sparse arm of the comparison; its evals run at steps 1000 and 2000, after the warmup.
 
 ## Cost
 
@@ -43,6 +51,18 @@ of the sequence. Each query also scores the mean key of every earlier block.
 attention in both FLOPs and memory. The sparsity is only in the math. Saving compute and KV reads needs a block-sparse
 kernel that takes the per-query block indices. Splash attention's masks are static, so it does not apply as is. The
 launch block size of 128 matches Splash's block size so that such a kernel can tile the same way.
+
+`attention_query_chunk` bounds the memory: the routed layer builds its logits that many queries at a time, each chunk
+under `jax.checkpoint`, so the backward pass holds one chunk's `[Q, K]` arrays at a time. The output and gradients are
+the same as without it. The launch uses chunks of 1024.
+
+## Recall eval
+
+Every eval also logs the loss on recall positions (`experiments/grug/recall_eval.py`, shared by every variant of the
+comparison): positions whose next token occurred earlier in the same document but not among the last 32 tokens (the
+L layers' window), and is not one of the 100 most frequent targets of the recall eval batches. Only a global layer can
+see the earlier occurrence, so these positions measure what its sparse attention retrieves. It logs
+`eval/recall/{loss,accuracy,position_fraction,other_loss,positions}`.
 
 ## Launch
 
