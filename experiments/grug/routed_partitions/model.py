@@ -7,7 +7,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import NamedTuple
+from typing import Any, NamedTuple, TypeVar
 
 import equinox as eqx
 import jax
@@ -32,6 +32,7 @@ from levanter.kernels.pallas.autotune_utils import named_sharding_of
 
 # Fill for masked attention logits; finite so a fully masked (padding) row still softmaxes without NaNs.
 _MASKED_LOGIT = -1e9
+T = TypeVar("T")
 # Seed of the random re-seeding of dead centroids; the training step folds in its step number.
 _CENTROID_RESEED_SEED = 0
 
@@ -107,9 +108,13 @@ class GrugModelConfig:
     centroid_ema_decay: float = 0.99
     centroid_ema_source: CentroidEmaSource = CentroidEmaSource.KEYS
     centroid_reseed_fraction: float = 0.0
-    # Training steps at the start during which sparse layers attend to every allowed key with no routing bias.
-    # Evaluation always routes.
+    # Training steps at the start during which routed layers run dense causal attention, the same `attention` call
+    # as a dense G layer, on the same q, k and v, and the router losses are off. Routing still runs, so EMA
+    # centroids keep tracking the batches. Only the training step applies it; evaluation always routes.
     dense_warmup_steps: int = 0
+    # Routed layers build their [Q, K] logits for this many queries at a time, under remat, to bound activation
+    # memory; None builds them for the whole sequence at once. The output is the same either way.
+    attention_query_chunk: int | None = None
     # Interleaved local and global layers, one letter per layer. "L": RoPE and causal attention over the last
     # `sliding_window` keys. "G": no positional encoding (NoPE) and routed partition attention over the whole prefix,
     # or dense causal attention if not `route_global`. None makes every layer a RoPE routed partition layer.
@@ -133,6 +138,8 @@ class GrugModelConfig:
             raise ValueError(f"centroid_reseed_fraction must be non-negative, got {self.centroid_reseed_fraction}")
         if self.dense_warmup_steps < 0:
             raise ValueError(f"dense_warmup_steps must be non-negative, got {self.dense_warmup_steps}")
+        if self.attention_query_chunk is not None and self.attention_query_chunk <= 0:
+            raise ValueError(f"attention_query_chunk must be positive, got {self.attention_query_chunk}")
         if self.n_partitions <= 0:
             raise ValueError(f"n_partitions must be positive, got {self.n_partitions}")
         if not 0 < self.partition_top_k <= self.n_partitions:
@@ -260,7 +267,7 @@ class CausalSelfAttention(eqx.Module):
     ) -> tuple[Float[Array, "B S D"], RoutingStats | None]:
         """Return the attention output and, in sparse layers, the router stats.
 
-        `dense_attention` (the dense warmup) makes a sparse layer read every allowed key with no routing bias.
+        `dense_attention` (the dense warmup) makes a sparse layer run dense causal attention instead.
         """
         # The backward-flow probes of `trace_grads`, written out because this call also returns router stats.
         x = log_backward_activation(x, site=ACT_IN)
@@ -293,7 +300,8 @@ class CausalSelfAttention(eqx.Module):
             centroids = self.centroids
             if cfg.centroid_update != CentroidUpdate.GRADIENT:
                 centroids = jax.lax.stop_gradient(centroids)
-            attn_out, stats = routed_partition_attention(
+            route = functools.partial(
+                routed_partition_attention,
                 q_content,
                 k_route,
                 q,
@@ -307,11 +315,60 @@ class CausalSelfAttention(eqx.Module):
                 cosine_temp=cfg.router_cosine_temp,
                 router_bias=cfg.router_bias,
                 ema_source=cfg.centroid_ema_source if cfg.centroid_update == CentroidUpdate.EMA else None,
-                dense_attention=dense_attention,
+                query_chunk=cfg.attention_query_chunk,
             )
+
+            def dense() -> tuple[jax.Array, RoutingStats]:
+                # The router stats of the warmup: routing runs for the EMA step, attention reads every allowed key.
+                _, warmup_stats = route(attend=False)
+                return pin_like(attention(q, k, v, mask), q), warmup_stats
+
+            attn_out, stats = dense_warmup_switch(dense_attention, dense, lambda: route(attend=True))
         attn_out = rearrange(attn_out, "... n d -> ... (n d)")
         out = jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
         return log_backward_activation(out), stats
+
+
+def dense_warmup_switch(dense_attention: jax.Array | bool, dense_fn: Callable[[], T], sparse_fn: Callable[[], T]) -> T:
+    """Run `dense_fn` during the dense warmup and `sparse_fn` after it.
+
+    A Python bool picks the branch at trace time, so evaluation and runs without a warmup trace the sparse path
+    alone. The training step passes a traced flag, and `lax.cond` runs one branch per step.
+    """
+    if isinstance(dense_attention, bool):
+        return dense_fn() if dense_attention else sparse_fn()
+    return jax.lax.cond(dense_attention, dense_fn, sparse_fn)
+
+
+def pin_like(x: jax.Array, like: jax.Array) -> jax.Array:
+    """Give `x` the layout of `like`, so that the dense branch returns the type the sparse branch does."""
+    sharding = named_sharding_of(like)
+    return x if sharding is None else reshard(x, sharding)
+
+
+def map_query_chunks(fn: Callable[..., Any], chunk: int | None, *row_args: jax.Array) -> Any:
+    """`fn(*row_args)`, computed `chunk` queries at a time.
+
+    Every array in `row_args` and in the output has the query axis at position 1.
+    Chunks run one after another under `lax.map`, each under remat, so the backward pass also holds one chunk's
+    intermediates at a time. Each query's output depends only on its own row, so this changes no value.
+    """
+    seq_len = row_args[0].shape[1]
+    if chunk is None or chunk >= seq_len:
+        return fn(*row_args)
+    if seq_len % chunk != 0:
+        raise ValueError(f"the sequence length {seq_len} is not a multiple of the query chunk {chunk}")
+    num_chunks = seq_len // chunk
+
+    def split(x: jax.Array) -> jax.Array:
+        return jnp.moveaxis(x.reshape(x.shape[0], num_chunks, chunk, *x.shape[2:]), 1, 0)
+
+    def merge(y: jax.Array) -> jax.Array:
+        y = jnp.moveaxis(y, 0, 1)
+        return y.reshape(y.shape[0], seq_len, *y.shape[3:])
+
+    chunks = jax.lax.map(jax.checkpoint(lambda args: fn(*args)), tuple(split(x) for x in row_args))
+    return jax.tree.map(merge, chunks)
 
 
 def sliding_window_mask(mask: AttentionMask | jax.Array, window: int) -> AttentionMask | jax.Array:
@@ -437,7 +494,6 @@ def _routed_partition_attention_math(
     v: Float[Array, "B K Hkv D"],
     centroids: Float[Array, "Hkv P D"],
     mask: AttentionMask | jax.Array,
-    dense_attention: jax.Array | bool,
     *,
     top_k: int,
     local_window: int,
@@ -445,7 +501,9 @@ def _routed_partition_attention_math(
     cosine_temp: float | None,
     router_bias: bool,
     ema_source: CentroidEmaSource | None,
-) -> tuple[Float[Array, "B Q Hq D"], RoutingStats]:
+    query_chunk: int | None,
+    attend: bool,
+) -> tuple[Float[Array, "B Q Hq D"] | None, RoutingStats]:
     batch, seq_len, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[2]
     groups = num_q_heads // num_kv_heads
@@ -456,49 +514,78 @@ def _routed_partition_attention_math(
         allowed = jnp.ones((seq_len, seq_len), dtype=jnp.bool_)
     if allowed.dtype != jnp.bool_:
         raise ValueError("routed partition attention needs a boolean mask, not an additive bias")
-    allowed = jnp.broadcast_to(allowed, (batch, seq_len, seq_len))[:, None, :, :]
+    if allowed.ndim == 2:
+        allowed = allowed[None]
 
     routing = partition_routing(q_content, k_content, centroids, top_k=top_k, cosine_temp=cosine_temp)
     key_one_hot = jax.nn.one_hot(routing.key_partition, n_partitions, dtype=jnp.float32)
-    key_selected = jnp.einsum("bhqp,bhkp->bhqk", routing.selected.astype(jnp.float32), key_one_hot) > 0
-    key_log_gate = jnp.einsum("bhqp,bhkp->bhqk", routing.log_gates, key_one_hot)
 
-    positions = jnp.arange(seq_len)
-    local = (positions[:, None] - positions[None, :]) < local_window
-    keep = jnp.logical_and(allowed, jnp.logical_or(key_selected, local))
-    # The dense warmup reads every allowed key, with no bias: plain causal attention.
-    keep = jnp.where(dense_attention, allowed, keep)
+    def rows(
+        q: jax.Array,
+        allowed: jax.Array,
+        selected: jax.Array,
+        log_gates: jax.Array,
+        gate_logits: jax.Array,
+        positions: jax.Array,
+    ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+        num_queries = q.shape[1]
+        # The per-query router arrays come in as [B, Q, Hkv, P] so that the query axis is axis 1.
+        selected, log_gates, gate_logits = (jnp.moveaxis(x, 1, 2) for x in (selected, log_gates, gate_logits))
+        allowed = jnp.broadcast_to(allowed, (batch, num_queries, seq_len))[:, None, :, :]
+        key_selected = jnp.einsum("bhqp,bhkp->bhqk", selected.astype(jnp.float32), key_one_hot) > 0
+        key_log_gate = jnp.einsum("bhqp,bhkp->bhqk", log_gates, key_one_hot)
 
-    q = q.reshape(batch, seq_len, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
-    logits = jnp.einsum("bqhgd,bkhd->bhgqk", q, k, preferred_element_type=jnp.float32)
-    if router_bias:
-        # Gated softmax: a routed key's logit gets log(top_k · g_e(q)) + log(P · π_j[e]). The constants center the
-        # bias at 0 for uniform routing, so routed and local keys start on equal footing and full, uniform routing
-        # is exactly dense attention. Local-window keys get no bias, even when their partition is selected: they
-        # are read whatever the router does, so routing neither raises nor lowers them. The router's
-        # language-modeling gradient comes from the routed keys.
-        routed_bias = math.log(top_k) + key_log_gate + math.log(n_partitions) + routing.key_log_prob[:, :, None, :]
-        bias = jnp.where(local, 0.0, routed_bias)
-        bias = jnp.where(dense_attention, 0.0, bias)
-        logits = logits + bias[:, :, None]
-    routed_logits = jnp.where(keep[:, :, None], logits, _MASKED_LOGIT)
-    weights = jax.nn.softmax(routed_logits, axis=-1).astype(v.dtype)
-    out = jnp.einsum("bhgqk,bkhd->bqhgd", weights, v)
-    out = out.reshape(batch, seq_len, num_q_heads, head_dim).astype(v.dtype)
+        local = (positions[0][:, None] - jnp.arange(seq_len)[None, :]) < local_window
+        keep = jnp.logical_and(allowed, jnp.logical_or(key_selected, local))
 
-    if compute_distill:
-        # Target: how dense attention spreads its mass over partitions, among the keys outside the local window. The
-        # gate is trained as a softmax over all partitions so that the top-k choice itself moves toward that mass.
-        dense = jax.nn.softmax(jnp.where(allowed[:, :, None], logits, _MASKED_LOGIT), axis=-1).mean(axis=2)
-        dense = jax.lax.stop_gradient(jnp.where(local, 0.0, dense))
-        mass = jnp.einsum("bhqk,bhkp->bhqp", dense, key_one_hot)
-        total = mass.sum(axis=-1, keepdims=True)
-        has_routed_keys = total[..., 0] > 1e-6
-        target = mass / jnp.maximum(total, 1e-6)
-        log_target = jnp.log(jnp.where(target > 0, target, 1.0))
-        kl = jnp.sum(target * (log_target - jax.nn.log_softmax(routing.gate_logits, axis=-1)), axis=-1)
+        q = q.reshape(batch, num_queries, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
+        logits = jnp.einsum("bqhgd,bkhd->bhgqk", q, k, preferred_element_type=jnp.float32)
+        if router_bias:
+            # Gated softmax: a routed key's logit gets log(top_k · g_e(q)) + log(P · π_j[e]). The constants center
+            # the bias at 0 for uniform routing, so routed and local keys start on equal footing and full, uniform
+            # routing is exactly dense attention. Local-window keys get no bias, even when their partition is
+            # selected: they are read whatever the router does, so routing neither raises nor lowers them. The
+            # router's language-modeling gradient comes from the routed keys.
+            routed_bias = math.log(top_k) + key_log_gate + math.log(n_partitions) + routing.key_log_prob[:, :, None, :]
+            bias = jnp.where(local, 0.0, routed_bias)
+            logits = logits + bias[:, :, None]
+        routed_logits = jnp.where(keep[:, :, None], logits, _MASKED_LOGIT)
+        weights = jax.nn.softmax(routed_logits, axis=-1).astype(v.dtype)
+        out = jnp.einsum("bhgqk,bkhd->bqhgd", weights, v)
+        out = out.reshape(batch, num_queries, num_q_heads, head_dim).astype(v.dtype)
+
+        if compute_distill:
+            # Target: how dense attention spreads its mass over partitions, among the keys outside the local window.
+            # The gate is trained as a softmax over all partitions so that the top-k choice itself moves toward that
+            # mass.
+            dense = jax.nn.softmax(jnp.where(allowed[:, :, None], logits, _MASKED_LOGIT), axis=-1).mean(axis=2)
+            dense = jax.lax.stop_gradient(jnp.where(local, 0.0, dense))
+            mass = jnp.einsum("bhqk,bhkp->bhqp", dense, key_one_hot)
+            total = mass.sum(axis=-1, keepdims=True)
+            has_routed_keys = total[..., 0] > 1e-6
+            target = mass / jnp.maximum(total, 1e-6)
+            log_target = jnp.log(jnp.where(target > 0, target, 1.0))
+            kl = jnp.sum(target * (log_target - jax.nn.log_softmax(gate_logits, axis=-1)), axis=-1)
+        else:
+            kl = jnp.zeros(keep.shape[:-1], dtype=jnp.float32)
+            has_routed_keys = jnp.zeros(keep.shape[:-1], dtype=jnp.bool_)
+        keys_read = keep.sum(axis=-1).astype(jnp.float32)
+        keys_allowed = jnp.broadcast_to(allowed, keep.shape).sum(axis=-1).astype(jnp.float32)
+        # Per-query stats go out as [B, Q, Hkv], query axis 1.
+        return out, tuple(jnp.moveaxis(x, 2, 1) for x in (keys_read, keys_allowed, kl, has_routed_keys))
+
+    if attend:
+        per_query = tuple(jnp.moveaxis(x, 2, 1) for x in (routing.selected, routing.log_gates, routing.gate_logits))
+        # Positions carry a size-1 batch axis so that their query axis is axis 1, like the other row arguments.
+        out, row_stats = map_query_chunks(rows, query_chunk, q, allowed, *per_query, jnp.arange(seq_len)[None])
+        keys_read, keys_allowed, kl, has_routed_keys = (jnp.moveaxis(x, 1, 2) for x in row_stats)
         distill_loss = jnp.sum(jnp.where(has_routed_keys, kl, 0.0)) / jnp.maximum(has_routed_keys.sum(), 1)
     else:
+        # The dense warmup reads every allowed key and has no distillation loss.
+        out = None
+        keys_allowed = jnp.broadcast_to(allowed[:, None], (batch, num_kv_heads, seq_len, seq_len))
+        keys_allowed = keys_allowed.sum(axis=-1).astype(jnp.float32)
+        keys_read = keys_allowed
         distill_loss = jnp.zeros((), dtype=jnp.float32)
 
     ema = None
@@ -506,8 +593,6 @@ def _routed_partition_attention_math(
         ema = centroid_ema_stats(q_content, k_content, routing, source=ema_source, cosine=cosine_temp is not None)
 
     fraction = key_one_hot.mean(axis=(0, 2))
-    keys_read = keep.sum(axis=-1).astype(jnp.float32)
-    keys_allowed = jnp.broadcast_to(allowed, keep.shape).sum(axis=-1).astype(jnp.float32)
     stats = RoutingStats(
         load_balancing_loss=load_balancing_loss(routing.key_partition, routing.key_probs),
         distill_loss=distill_loss,
@@ -535,15 +620,18 @@ def routed_partition_attention(
     cosine_temp: float | None = None,
     router_bias: bool = True,
     ema_source: CentroidEmaSource | None = None,
-    dense_attention: jax.Array | bool = False,
-) -> tuple[Float[Array, "B Q Hq D"], RoutingStats]:
+    query_chunk: int | None = None,
+    attend: bool = True,
+) -> tuple[Float[Array, "B Q Hq D"] | None, RoutingStats]:
     """Causal attention where each query reads its local window plus the keys of its `top_k` partitions.
 
     `q_content` and `k_content` are the vectors the router reads (the pre-RoPE projections); `q` and `k` are the ones
     the attention logits use. With `ema_source`, the stats carry the batch's vectors per partition for the EMA
-    centroid step. `dense_attention` reads every allowed key with no bias instead. This materializes the full
-    [Q, K] logits, so it costs as much as dense reference attention. The sparsity is in the math only; saving
-    compute and KV reads needs a gather or block-sparse kernel.
+    centroid step. This materializes the [Q, K] logits, so it costs as much as dense reference attention. The
+    sparsity is in the math only; saving compute and KV reads needs a gather or block-sparse kernel. `query_chunk`
+    builds the logits that many queries at a time (see `map_query_chunks`), which bounds the memory and changes no
+    value. With `attend=False` only the routing runs: the output is None and the stats count every allowed key, as
+    the dense warmup reads them.
     """
     if q.shape[1] != k.shape[1]:
         raise ValueError("routed partition attention is self-attention: q and k need the same sequence length")
@@ -555,19 +643,24 @@ def routed_partition_attention(
         cosine_temp=cosine_temp,
         router_bias=router_bias,
         ema_source=ema_source,
+        query_chunk=query_chunk,
+        attend=attend,
     )
-    # A traced dense_attention must enter auto_axes as an argument, not a closure, so its mesh matches.
-    dense_attention = jnp.asarray(dense_attention, dtype=jnp.bool_)
     out_sharding = named_sharding_of(q)
     if out_sharding is None:
-        return fn(q_content, k_content, q, k, v, centroids, mask, dense_attention)
+        return fn(q_content, k_content, q, k, v, centroids, mask)
     # As in reference attention: explicit axes cannot infer every contraction layout, so run under Auto axes
     # and pin the output layout. The stats are replicated.
+    stats_sharding = NamedSharding(out_sharding.mesh, P())
+    if not attend:
+        # pyrefly: ignore[bad-assignment]  # auto_axes's decorator overload erases the wrapped signature
+        routing_only: Callable[..., RoutingStats] = auto_axes(lambda *args: fn(*args)[1], out_sharding=stats_sharding)
+        return None, routing_only(q_content, k_content, q, k, v, centroids, mask)
     # pyrefly: ignore[bad-assignment]  # auto_axes's decorator overload erases the wrapped signature
     wrapped: Callable[..., tuple[Float[Array, "B Q Hq D"], RoutingStats]] = auto_axes(
-        fn, out_sharding=(out_sharding, NamedSharding(out_sharding.mesh, P()))
+        fn, out_sharding=(out_sharding, stats_sharding)
     )
-    return wrapped(q_content, k_content, q, k, v, centroids, mask, dense_attention)
+    return wrapped(q_content, k_content, q, k, v, centroids, mask)
 
 
 class MLP(eqx.Module):
@@ -715,7 +808,7 @@ class Transformer(eqx.Module):
 
         The router losses are added to reduced losses only; `reduction="none"` returns per-position cross-entropy.
         With `return_router_metrics`, also return the router metrics and the stacked stats the EMA centroid step
-        reads. `dense_attention` is the dense warmup.
+        reads. `dense_attention` is the dense warmup, which also turns the router losses off.
         """
         hidden, stats = self(token_ids, mask=mask, dense_attention=dense_attention)
         labels = jnp.pad(token_ids[:, 1:], ((0, 0), (0, 1))).astype(jnp.int32)
@@ -736,6 +829,9 @@ class Transformer(eqx.Module):
         if stats is not None:
             aux_loss = self.config.router_aux_weight * jnp.mean(stats.load_balancing_loss)
             aux_loss = aux_loss + self.config.router_distill_weight * jnp.mean(stats.distill_loss)
+            # The dense warmup trains as the dense arm does: cross-entropy only.
+            if dense_attention is not False:
+                aux_loss = jnp.where(dense_attention, 0.0, aux_loss)
         loss = cross_entropy_loss + aux_loss if reduction != "none" else cross_entropy_loss
         if not return_router_metrics:
             return loss
@@ -846,8 +942,11 @@ __all__ = [
     "Transformer",
     "centroid_ema_stats",
     "debug_mesh_and_token_pspec",
+    "dense_warmup_switch",
     "load_balancing_loss",
+    "map_query_chunks",
     "partition_routing",
+    "pin_like",
     "routed_partition_attention",
     "sliding_window_mask",
     "update_centroids",

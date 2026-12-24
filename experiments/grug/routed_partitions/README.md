@@ -46,8 +46,10 @@ Routing is hard from step 0 unless `dense_warmup_steps` is set, and evaluation a
   the keys read is plain softmax attention.
 - **Previous-token routing key.** `router_key_prev_token` adds a learned projection of the previous position's block
   input to the routing key, so a key can be filed under the token before it.
-- **Dense warmup.** For the first `dense_warmup_steps` training steps, routed layers read every allowed key with no
-  bias. Only the training step applies it.
+- **Dense warmup.** For the first `dense_warmup_steps` training steps, routed layers run dense causal attention: the
+  same `attention` call a dense G layer makes, on the same q, k and v, and the router losses are off, so a run with a
+  warmup starts exactly as the dense arm does. Routing still runs, so EMA centroids keep tracking the batches. The
+  train step switches with `lax.cond` on the step count; evaluation always routes, whatever the step.
 
 ### Centroid updates
 
@@ -90,8 +92,9 @@ routed layer.
 | `centroid_ema_decay` | 0.99 | EMA decay |
 | `centroid_ema_source` | `queries` | `keys`, `queries` or `queries_and_keys` |
 | `centroid_reseed_fraction` | 0.1 | dead-partition threshold, as a share of the uniform load |
-| `dense_warmup_steps` | 1000 | training steps of dense attention in routed layers |
-| `layer_pattern` | `LGLGLG` | L and G layers |
+| `dense_warmup_steps` | 500 | training steps of dense attention in routed layers |
+| `attention_query_chunk` | 1024 | queries per chunk of the routed `[Q, K]` logits; None builds them at once |
+| `layer_pattern` | `LGLGLGLGLGLG` | L and G layers |
 | `route_global` | True | route the G layers; False makes them dense |
 | `sliding_window` | 32 | keys each L-layer query reads |
 
@@ -109,7 +112,13 @@ auxiliary loss, the load-balancing and distillation losses, and the mean keys re
 (`keys_per_query`, and `keys_fraction` as a share of the causal keys). Per routed layer `i` it also logs these under
 `layer_{i}/`, with the largest partition's share of keys (`max_partition_fraction`) and the entropy of the partition
 shares (`partition_entropy`; `log P` is uniform). During the dense warmup the key counts are those of dense
-attention.
+attention, and the weighted auxiliary loss is 0.
+
+Every eval also logs the loss on recall positions (`experiments/grug/recall_eval.py`, shared by every variant of the
+comparison): positions whose next token occurred earlier in the same document but not among the last 32 tokens (the
+L layers' window), and is not one of the 100 most frequent targets of the recall eval batches. Only a global layer can
+see the earlier occurrence, so these positions measure what its sparse attention retrieves. It logs
+`eval/recall/{loss,accuracy,position_fraction,other_loss,positions}`.
 
 ## Cost
 
@@ -117,6 +126,10 @@ attention.
 reference attention in FLOPs and memory, plus the routing einsums. The sparsity is only in the math. Saving compute
 and KV reads needs a gather or block-sparse kernel that reads each query's partitions, and keys per partition vary
 with the data, so such a kernel needs variable-length segments or a capacity limit.
+
+`attention_query_chunk` bounds the memory: the routed layer builds its logits that many queries at a time, each chunk
+under `jax.checkpoint`, so the backward pass holds one chunk's `[Q, K]` arrays at a time. The output, stats and
+gradients are the same as without it.
 
 ## Launch
 

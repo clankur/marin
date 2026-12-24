@@ -339,6 +339,11 @@ def _make_train_step(
         compute_watch: bool = False,
         compute_backward_flow: bool = False,
     ):
+        # The dense warmup: sparse layers run dense causal attention while the step count is below it. Without one,
+        # the flag is a Python False and the step traces the sparse path alone.
+        warmup_steps = state.params.config.dense_warmup_steps
+        dense_attention = state.step < warmup_steps if warmup_steps > 0 else False
+
         def loss_fn(params):
             compute_params = mp.cast_to_compute(params)
             return compute_params.next_token_loss(
@@ -349,7 +354,7 @@ def _make_train_step(
                 logsumexp_weight=z_loss,
                 loss_implementation=loss_implementation,
                 return_router_metrics=True,
-                dense_attention=state.step < params.config.dense_warmup_steps,
+                dense_attention=dense_attention,
             )
 
         backward_flow_stats = None
