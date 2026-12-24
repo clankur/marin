@@ -76,7 +76,7 @@ routed layer.
 
 ## Knobs
 
-| Field | Learned-centroid arm | Meaning |
+| Field | `partitions-ema` arm | Meaning |
 | --- | --- | --- |
 | `n_partitions` | 16 | centroids per KV head |
 | `partition_top_k` | 4 | partitions each query reads |
@@ -121,8 +121,8 @@ with the data, so such a kernel needs variable-length segments or a capacity lim
 ## Launch
 
 `launch.py` builds three arms of the L/G sparse-attention comparison, which differ only in the G layers: dense MQA
-(`dense-mqa`), EMA query-built centroids (`partitions-ema`) and frozen random centroids (`partitions-frozen`). The
-routed-KV and NSA arms launch from their own variants.
+(`dense-mqa`), EMA query-built centroids (`partitions-ema`) and frozen random centroids (`partitions-frozen`). All
+log to the W&B group `grug-sparse-lg-4k`, where arms of other variants at the same read budget can join them.
 
 ```bash
 uv run python experiments/grug/routed_partitions/launch.py --version dev --run

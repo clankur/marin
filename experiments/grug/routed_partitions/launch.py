@@ -1,13 +1,20 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""grug-routed-partitions trial run, authored as a lazy artifact.
+"""grug-routed-partitions arms of the L/G sparse-attention comparison, authored as lazy artifacts.
 
-Same model, data, and optimizer as ``experiments/grug/base/launch.py``, with routed partition attention: keys join
-learned content partitions, and each query attends to its local window plus the keys of its top partitions through
-a gated softmax (see ``model.routed_partition_attention``).
+Same data and optimizer as ``experiments/grug/base/launch.py``. The model interleaves local and global layers
+(``layer_pattern="LGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding
+and attend over the whole prefix. Attention is MQA (one KV head). Three arms differ only in the G layers:
 
-The run is a function that returns a typed :class:`Checkpoint` handle addressed by an
+- ``dense-mqa``: dense causal attention, the baseline.
+- ``partitions-ema``: routed partition attention with EMA query-built centroids, cosine routing, no routing bias
+  and a dense warmup (see ``model.routed_partition_attention`` and ``model.update_centroids``).
+- ``partitions-frozen``: the same with the centroids frozen at their random init, the control for learned routing.
+
+Arms of other attention variants join the comparison through the same W&B group, ``grug-sparse-lg-4k``.
+
+Each run is a function that returns a typed :class:`Checkpoint` handle addressed by an
 explicit ``name@version``. The model, optimizer, data mixture, token budget, and evals
 are stated inline; the output path is ``ctx.output_path`` and the TPU is a run-arg, so neither
 bears on the artifact's identity.
@@ -45,14 +52,16 @@ from experiments.datasets.paloma import paloma_datasets
 from experiments.datasets.proofpile import proofpile_dataset
 from experiments.datasets.starcoder import starcoder_dataset
 from experiments.datasets.uncheatable import uncheatable_datasets
-from experiments.grug.routed_partitions.model import GrugModelConfig
+from experiments.grug.routed_partitions.model import CentroidEmaSource, CentroidUpdate, GrugModelConfig
 from experiments.grug.routed_partitions.train import GrugEvalConfig, GrugRunConfig, GrugTrainerConfig, run_grug
 from experiments.llama import llama3_tokenizer
 
 # The TPU the training job is dispatched onto. A run-arg, not part of the config's
 # identity: re-running on a different TPU is the same checkpoint. The launcher step
-# runs inline (run_grug dispatches its own Fray job).
-_TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-8")
+# runs inline (run_grug dispatches its own Fray job). The routed G layers mask dense [Q, K] logits, about 8.6 GB in
+# float32 per layer at 16 sequences of 4096 tokens per chip, so the 512-sequence batch needs 32 chips. Every arm of
+# the comparison uses the same slice.
+_TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-64")
 
 # Nemotron CC mixture weights: the corpus's TiB proportions, plus starcoder and
 # proof-pile at their published weights. Policy lives here, in the experiment.
@@ -67,23 +76,48 @@ _NEMOTRON_WEIGHTS = {
 }
 _STARCODER_WEIGHT = 0.25
 _PROOFPILE_WEIGHT = 0.055
+# The W&B group of every arm of the comparison, across the sparse-attention variants.
+_COMPARISON_GROUP = "grug-sparse-lg-4k"
 
 
-GRUG_130M_ROUTED_PARTITIONS_MODEL = GrugModelConfig(
+# The layout every arm of the comparison shares: about 146M parameters, 6 layers alternating local RoPE window
+# layers and global NoPE layers, MQA. With route_global=False the G layers are dense: the baseline.
+GRUG_LG_DENSE_MQA_MODEL = GrugModelConfig(
     vocab_size=128_256,
     hidden_dim=512,
     intermediate_dim=1792,
     num_layers=6,
     num_heads=8,
-    num_kv_heads=8,
+    num_kv_heads=1,
     max_seq_len=4096,
     head_dim=None,
-    # With balanced partitions, a query at position i reads about min(i + 1, 128) + (i + 1 - 128) / 8 keys: 624 at
-    # the end of the sequence and 366 on average, about 18% of the causal keys. Unbalanced partitions change this.
+    layer_pattern="LGLGLG",
+    route_global=False,
+    sliding_window=32,
+)
+
+# Routed G layers. With balanced partitions a query at position i reads min(i + 1, 32) + (i + 1 - 32) / 4 keys: 536
+# on average over the 4096 positions and 1048 at the last; other variants' arms are sized to the same mean.
+# The dense warmup spans the first half of training.
+GRUG_LG_EMA_PARTITIONS_MODEL = dataclasses.replace(
+    GRUG_LG_DENSE_MQA_MODEL,
+    route_global=True,
     n_partitions=16,
-    partition_top_k=2,
-    local_window=128,
+    partition_top_k=4,
+    local_window=32,
     router_aux_weight=1e-2,
+    router_cosine_temp=10.0,
+    router_bias=False,
+    centroid_update=CentroidUpdate.EMA,
+    centroid_ema_decay=0.99,
+    centroid_ema_source=CentroidEmaSource.QUERIES,
+    centroid_reseed_fraction=0.1,
+    dense_warmup_steps=1_000,
+)
+
+# The control: the same routing with the centroids frozen at their random init.
+GRUG_LG_FROZEN_PARTITIONS_MODEL = dataclasses.replace(
+    GRUG_LG_EMA_PARTITIONS_MODEL, centroid_update=CentroidUpdate.FROZEN
 )
 
 
@@ -123,9 +157,9 @@ class GrugRoutedPartitionsLaunchConfig:
     eval_ema: bool = False
 
 
-def _resolve_run_id(default_run_id: str) -> str:
-    """Resolve run id and append `FERRY_DATE` when launching from ferry workflows."""
-    run_id = os.environ.get("GRUG_RUN_ID", default_run_id)
+def _resolve_run_id(arm: str) -> str:
+    """Resolve the arm's run id: `GRUG_RUN_ID` replaces the default prefix, and ferry workflows append `FERRY_DATE`."""
+    run_id = f"{os.environ.get('GRUG_RUN_ID', 'grug-sparse-lg')}-{arm}"
     ferry_date = os.environ.get("FERRY_DATE")
     if ferry_date:
         run_id = f"{run_id}-{ferry_date}"
@@ -194,7 +228,7 @@ def build_grug_run_config(launch: GrugRoutedPartitionsLaunchConfig) -> GrugRunCo
     )
 
 
-def run_grug_routed_partitions_trial(config: GrugRoutedPartitionsLaunchConfig) -> None:
+def run_grug_routed_partitions_arm(config: GrugRoutedPartitionsLaunchConfig) -> None:
     """Build the full grug run config and dispatch the training job to Fray.
 
     Runs inline on the launcher; ``run_grug`` submits the job and blocks until it
@@ -203,14 +237,17 @@ def run_grug_routed_partitions_trial(config: GrugRoutedPartitionsLaunchConfig) -
     run_grug(build_grug_run_config(config))
 
 
-def grug_routed_partitions_trial(*, version: str | None = None) -> ArtifactStep[LevanterCheckpoint]:
-    """The routed-partitions grug trial on the Nemotron mix as a lazy checkpoint.
+def grug_sparse_lg_arm(
+    arm: str, model: GrugModelConfig, *, version: str | None = None
+) -> ArtifactStep[LevanterCheckpoint]:
+    """One arm of the L/G sparse-attention comparison on the Nemotron mix as a lazy checkpoint.
 
+    Every arm, in this variant and the others, trains on the same data for the same steps with the same optimizer.
     Every component is a :class:`Dataset` handle, so the whole graph lowers via
     :func:`~marin.execution.lazy.lower`. The paloma/uncheatable suites are validation
     (weight 0).
     """
-    name = "grug/routed-partitions-trial"
+    name = f"grug/sparse-lg-{arm}"
     version = resolve_version(name, version)
     nem = nemotron_datasets(tokenizer=llama3_tokenizer)
     train = {nem[split]: weight for split, weight in _NEMOTRON_WEIGHTS.items()}
@@ -221,11 +258,11 @@ def grug_routed_partitions_trial(*, version: str | None = None) -> ArtifactStep[
         *uncheatable_datasets(tokenizer=llama3_tokenizer).values(),
     ]
 
-    run_id = _resolve_run_id("grug-routed-partitions-trial")
+    run_id = _resolve_run_id(arm)
 
     def build_config(ctx: StepContext) -> GrugRoutedPartitionsLaunchConfig:
         return GrugRoutedPartitionsLaunchConfig(
-            model=GRUG_130M_ROUTED_PARTITIONS_MODEL,
+            model=model,
             data=mixture(ctx, train, validation=validation),
             output_path=ctx.output_path,
             run_id=run_id,
@@ -236,8 +273,8 @@ def grug_routed_partitions_trial(*, version: str | None = None) -> ArtifactStep[
             mp="params=float32,compute=bfloat16,output=bfloat16",
             tracker=WandbConfig(
                 project="marin",
-                tags=["grug", "routed-partitions"],
-                group="grug-routed-partitions-trial",
+                tags=["grug", "sparse-lg", arm],
+                group=_COMPARISON_GROUP,
                 name=None,  # filled from run_id in _resolve_tracker
                 replicate_path=ctx.output_path,
             ),
@@ -263,12 +300,24 @@ def grug_routed_partitions_trial(*, version: str | None = None) -> ArtifactStep[
         name=user_namespaced_name(name, version),
         version=version,
         artifact_type=LevanterCheckpoint,
-        run=run_grug_routed_partitions_trial,
+        run=run_grug_routed_partitions_arm,
         build_config=build_config,
         deps=(*train, *validation),
         runtime_args={"train_resources": _TRAIN_RESOURCES},
     )
 
 
+def grug_sparse_lg_partitions_arms() -> dict[str, ArtifactStep[LevanterCheckpoint]]:
+    """The dense baseline and the two routed-partition arms."""
+    return {
+        arm: grug_sparse_lg_arm(arm, model)
+        for arm, model in (
+            ("dense-mqa", GRUG_LG_DENSE_MQA_MODEL),
+            ("partitions-ema", GRUG_LG_EMA_PARTITIONS_MODEL),
+            ("partitions-frozen", GRUG_LG_FROZEN_PARTITIONS_MODEL),
+        )
+    }
+
+
 if __name__ == "__main__":
-    experiment_main(grug_routed_partitions_trial)()
+    experiment_main(grug_sparse_lg_partitions_arms)()
