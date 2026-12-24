@@ -51,7 +51,7 @@ from levanter.utils.logging import LoadingTimeTrackerIterator
 from experiments.grug.checkpointing import init_weights_only_from_checkpoint, restore_grug_state_from_checkpoint
 from experiments.grug.dispatch import dispatch_grug_training_run
 from experiments.grug.preemption import GracefulPreemption
-from experiments.grug.routed_partitions.model import GrugModelConfig, Transformer
+from experiments.grug.routed_partitions.model import GrugModelConfig, Transformer, update_centroids
 from experiments.grug.sharding_dump import dump_grug_state_sharding_run_artifact
 
 logger = logging.getLogger(__name__)
@@ -346,6 +346,7 @@ def _make_train_step(
                 logsumexp_weight=z_loss,
                 loss_implementation=loss_implementation,
                 return_router_metrics=True,
+                dense_attention=state.step < params.config.dense_warmup_steps,
             )
 
         backward_flow_stats = None
@@ -353,11 +354,15 @@ def _make_train_step(
             gradient_scale = jnp.sum(jnp.asarray(batch.loss_weight, dtype=jnp.float32))
             with capture_backward_flow(backward_flow_config, gradient_scale=gradient_scale):
                 with levanter.tracker.defer_tracker_for_jit() as backward_flow_stats:
-                    (loss, router_metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
+                    (loss, (router_metrics, routing_stats)), grads = jax.value_and_grad(loss_fn, has_aux=True)(
+                        state.params
+                    )
         else:
-            (loss, router_metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
+            (loss, (router_metrics, routing_stats)), grads = jax.value_and_grad(loss_fn, has_aux=True)(state.params)
         updates, opt_state = optimizer.update(grads, state.opt_state, state.params)
         params = optax.apply_updates(state.params, updates)
+        # Frozen and EMA centroids: undo the optimizer's step on them and take the EMA step from this batch.
+        params = update_centroids(params, state.params, routing_stats, step=state.step)
 
         if ema_beta is None:
             ema_params = None

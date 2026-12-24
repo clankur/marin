@@ -6,6 +6,7 @@ import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import NamedTuple
 
 import equinox as eqx
@@ -24,13 +25,45 @@ from levanter.analysis.backward_flow import (
     trace_backward_activation,
     trace_grads,
 )
-from levanter.grug.attention import AttentionMask, RotaryConfig, apply_rotary_embedding
+from levanter.grug.attention import AttentionMask, RotaryConfig, apply_rotary_embedding, attention
 from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 from levanter.grug.sharding import Pbatch, Pembed_vocab, Plm_head, Plogits, unshard
 from levanter.kernels.pallas.autotune_utils import named_sharding_of
 
 # Fill for masked attention logits; finite so a fully masked (padding) row still softmaxes without NaNs.
 _MASKED_LOGIT = -1e9
+# Seed of the random re-seeding of dead centroids; the training step folds in its step number.
+_CENTROID_RESEED_SEED = 0
+
+
+class LayerMode(StrEnum):
+    """The attention a layer runs."""
+
+    SPARSE = "sparse"
+    """Routed partition attention."""
+    DENSE = "dense"
+    SLIDING_WINDOW = "sliding_window"
+
+
+class CentroidUpdate(StrEnum):
+    """How the routing centroids change during training."""
+
+    GRADIENT = "gradient"
+    """The optimizer trains them through the routing bias and the load-balancing loss."""
+    EMA = "ema"
+    """A running k-means step after each optimizer step (`update_centroids`); they get no gradient."""
+    FROZEN = "frozen"
+    """They keep their random init: no gradient, no EMA and no weight decay."""
+
+
+class CentroidEmaSource(StrEnum):
+    """Which routing-space vectors the EMA centroids average."""
+
+    KEYS = "keys"
+    """Each key under its partition."""
+    QUERIES = "queries"
+    """Each query head under its group's top-1 partition. A key then joins the query cluster that scores it highest."""
+    QUERIES_AND_KEYS = "queries_and_keys"
 
 
 @dataclass(frozen=True)
@@ -48,19 +81,58 @@ class GrugModelConfig:
     layer_norm_eps: float = 1e-5
     initializer_std: float = 0.02
     rope: RotaryConfig = dataclasses.field(default_factory=RotaryConfig)
-    # Routed partitions: every KV head has `n_partitions` learned centroids. Each key joins the partition of its
+    # Routed partitions: every KV head has `n_partitions` centroids. Each key joins the partition of its
     # nearest centroid; each query reads the keys of its `partition_top_k` best partitions plus the last
     # `local_window` keys. With partition_top_k == n_partitions and uniform routing this is dense causal attention.
     n_partitions: int = 16
     partition_top_k: int = 2
     local_window: int = 128
-    # Weight of the Switch-style load-balancing loss on key assignments, averaged over layers.
+    # Weight of the Switch-style load-balancing loss on key assignments, averaged over routed layers.
     router_aux_weight: float = 1e-2
     # Weight of a KL from the dense attention mass per partition to the query gate; 0 turns it off.
     router_distill_weight: float = 0.0
+    # None routes on scaled dot products of q, k and the centroids. A value routes on their cosine similarity times
+    # this temperature, so no centroid wins on norm alone.
+    router_cosine_temp: float | None = None
+    # Adds a learned projection of the previous position's block input to the routing key, so a key can be filed
+    # under the token before it. The routing key at j still reads nothing after j.
+    router_key_prev_token: bool = False
+    # False drops the gate and membership bias from routed keys: the routing is then a pure mask, and attention over
+    # the keys read is plain softmax attention.
+    router_bias: bool = True
+    # How the centroids change during training; see CentroidUpdate.
+    centroid_update: CentroidUpdate = CentroidUpdate.GRADIENT
+    # EMA centroids only: the decay, the vectors averaged, and the share of its uniform load under which a partition
+    # counts as dead and is re-seeded with a vector of the batch (0 never re-seeds).
+    centroid_ema_decay: float = 0.99
+    centroid_ema_source: CentroidEmaSource = CentroidEmaSource.KEYS
+    centroid_reseed_fraction: float = 0.0
+    # Training steps at the start during which sparse layers attend to every allowed key with no routing bias.
+    # Evaluation always routes.
+    dense_warmup_steps: int = 0
+    # Interleaved local and global layers, one letter per layer. "L": RoPE and causal attention over the last
+    # `sliding_window` keys. "G": no positional encoding (NoPE) and routed partition attention over the whole prefix,
+    # or dense causal attention if not `route_global`. None makes every layer a RoPE routed partition layer.
+    layer_pattern: str | None = None
+    route_global: bool = True
+    sliding_window: int = 32
 
     def __post_init__(self) -> None:
         _ = self.inferred_head_dim
+        if self.layer_pattern is not None and (
+            len(self.layer_pattern) != self.num_layers or set(self.layer_pattern) - {"L", "G"}
+        ):
+            raise ValueError(f"layer_pattern needs one L or G per layer, got {self.layer_pattern!r}")
+        if self.sliding_window <= 0:
+            raise ValueError(f"sliding_window must be positive, got {self.sliding_window}")
+        if self.router_cosine_temp is not None and self.router_cosine_temp <= 0:
+            raise ValueError(f"router_cosine_temp must be positive, got {self.router_cosine_temp}")
+        if not 0 <= self.centroid_ema_decay < 1:
+            raise ValueError(f"centroid_ema_decay must be in [0, 1), got {self.centroid_ema_decay}")
+        if self.centroid_reseed_fraction < 0:
+            raise ValueError(f"centroid_reseed_fraction must be non-negative, got {self.centroid_reseed_fraction}")
+        if self.dense_warmup_steps < 0:
+            raise ValueError(f"dense_warmup_steps must be non-negative, got {self.dense_warmup_steps}")
         if self.n_partitions <= 0:
             raise ValueError(f"n_partitions must be positive, got {self.n_partitions}")
         if not 0 < self.partition_top_k <= self.n_partitions:
@@ -90,6 +162,20 @@ class GrugModelConfig:
             )
         return self.hidden_dim // self.num_heads
 
+    def layer_mode(self, layer_index: int) -> LayerMode:
+        if self.layer_pattern is None:
+            return LayerMode.SPARSE
+        if self.layer_pattern[layer_index] == "L":
+            return LayerMode.SLIDING_WINDOW
+        return LayerMode.SPARSE if self.route_global else LayerMode.DENSE
+
+    def uses_rope(self, layer_index: int) -> bool:
+        return self.layer_pattern is None or self.layer_pattern[layer_index] == "L"
+
+    @property
+    def sparse_layers(self) -> tuple[int, ...]:
+        return tuple(i for i in range(self.num_layers) if self.layer_mode(i) == LayerMode.SPARSE)
+
 
 class PartitionRouting(NamedTuple):
     """Router decisions for one layer. `Hkv` is the KV head and `P` the partition."""
@@ -104,6 +190,15 @@ class PartitionRouting(NamedTuple):
     """log g(q) on the selected partitions (a softmax over them only), and 0 on the others."""
 
 
+class CentroidEmaStats(NamedTuple):
+    """One batch's routing-space vectors per partition, for the EMA centroid step. Computed outside autodiff."""
+
+    assign_sum: Float[Array, "Hkv P D"]
+    assign_count: Float[Array, "Hkv P"]
+    sample: Float[Array, "Hkv N D"]
+    """The first sequence's vectors, to re-seed dead partitions from."""
+
+
 class RoutingStats(NamedTuple):
     """Per-layer router diagnostics. `load_balancing_loss` and `distill_loss` also enter the training loss."""
 
@@ -113,6 +208,12 @@ class RoutingStats(NamedTuple):
     partition_entropy: jax.Array
     keys_per_query: jax.Array
     keys_fraction: jax.Array
+    ema: CentroidEmaStats | None
+    """Only with EMA centroids."""
+
+
+# The scalar fields of RoutingStats, logged per layer.
+_SCALAR_STATS = tuple(name for name in RoutingStats._fields if name != "ema")
 
 
 class CausalSelfAttention(eqx.Module):
@@ -120,52 +221,105 @@ class CausalSelfAttention(eqx.Module):
     w_k: jax.Array
     w_v: jax.Array
     w_o: jax.Array
-    centroids: jax.Array
+    # Sparse layers only.
+    centroids: jax.Array | None
+    w_prev: jax.Array | None
     cfg: GrugModelConfig = eqx.field(static=True)
+    layer_index: int = eqx.field(static=True)
 
     @staticmethod
-    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray) -> "CausalSelfAttention":
+    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray, layer_index: int) -> "CausalSelfAttention":
         k_q, k_k, k_v, k_o, k_c = random.split(key, 5)
         d_model, n_heads, n_kv_heads, head_dim = cfg.hidden_dim, cfg.num_heads, cfg.num_kv_heads, cfg.inferred_head_dim
+        sparse = cfg.layer_mode(layer_index) == LayerMode.SPARSE
+        centroids = None
+        if sparse:
+            centroids = reshard(
+                _init_weight(k_c, (n_kv_heads, cfg.n_partitions, head_dim), cfg.initializer_std), P(None, None, None)
+            )
+        w_prev = None
+        if sparse and cfg.router_key_prev_token:
+            w_prev = reshard(
+                _init_weight(random.fold_in(k_c, 1), (d_model, n_kv_heads * head_dim), cfg.initializer_std),
+                P("data", "model"),
+            )
         return CausalSelfAttention(
             w_q=reshard(_init_weight(k_q, (d_model, n_heads * head_dim), cfg.initializer_std), P("data", "model")),
             w_k=reshard(_init_weight(k_k, (d_model, n_kv_heads * head_dim), cfg.initializer_std), P("data", "model")),
             w_v=reshard(_init_weight(k_v, (d_model, n_kv_heads * head_dim), cfg.initializer_std), P("data", "model")),
             w_o=reshard(_init_weight(k_o, (n_heads * head_dim, d_model), cfg.initializer_std), P("model", "data")),
-            centroids=reshard(
-                _init_weight(k_c, (n_kv_heads, cfg.n_partitions, head_dim), cfg.initializer_std), P(None, None, None)
-            ),
+            centroids=centroids,
+            w_prev=w_prev,
             cfg=cfg,
+            layer_index=layer_index,
         )
 
     @named_call
     def __call__(
-        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array
-    ) -> tuple[Float[Array, "B S D"], RoutingStats]:
+        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array, dense_attention: jax.Array | bool = False
+    ) -> tuple[Float[Array, "B S D"], RoutingStats | None]:
+        """Return the attention output and, in sparse layers, the router stats.
+
+        `dense_attention` (the dense warmup) makes a sparse layer read every allowed key with no routing bias.
+        """
         # The backward-flow probes of `trace_grads`, written out because this call also returns router stats.
         x = log_backward_activation(x, site=ACT_IN)
-        head_dim = self.cfg.inferred_head_dim
+        cfg = self.cfg
+        head_dim = cfg.inferred_head_dim
         seq_len = x.shape[1]
+        mode = cfg.layer_mode(self.layer_index)
 
         q_content = rearrange(jnp.einsum("bsh,hd->bsd", x, self.w_q), "... (n d) -> ... n d", d=head_dim)
         k_content = rearrange(jnp.einsum("bsh,hd->bsd", x, self.w_k), "... (m d) -> ... m d", d=head_dim)
         v = rearrange(jnp.einsum("bsh,hd->bsd", x, self.w_v), "... (m d) -> ... m d", d=head_dim)
-        q, k = apply_rotary_embedding(q_content, k_content, seq_len=seq_len, head_dim=head_dim, rope=self.cfg.rope)
-        attn_out, stats = routed_partition_attention(
-            q_content,
-            k_content,
-            q,
-            k,
-            v,
-            self.centroids,
-            mask,
-            top_k=self.cfg.partition_top_k,
-            local_window=self.cfg.local_window,
-            compute_distill=self.cfg.router_distill_weight > 0,
-        )
+        if cfg.uses_rope(self.layer_index):
+            q, k = apply_rotary_embedding(q_content, k_content, seq_len=seq_len, head_dim=head_dim, rope=cfg.rope)
+        else:
+            q, k = q_content, k_content
+
+        stats = None
+        if mode == LayerMode.SLIDING_WINDOW:
+            attn_out = attention(q, k, v, sliding_window_mask(mask, cfg.sliding_window))
+        elif mode == LayerMode.DENSE:
+            attn_out = attention(q, k, v, mask)
+        else:
+            assert self.centroids is not None
+            k_route = k_content
+            if cfg.router_key_prev_token:
+                assert self.w_prev is not None
+                x_prev = jnp.pad(x[:, :-1], ((0, 0), (1, 0), (0, 0)))
+                k_prev = jnp.einsum("bsh,hd->bsd", x_prev, self.w_prev)
+                k_route = k_route + rearrange(k_prev, "... (m d) -> ... m d", d=head_dim)
+            centroids = self.centroids
+            if cfg.centroid_update != CentroidUpdate.GRADIENT:
+                centroids = jax.lax.stop_gradient(centroids)
+            attn_out, stats = routed_partition_attention(
+                q_content,
+                k_route,
+                q,
+                k,
+                v,
+                centroids,
+                mask,
+                top_k=cfg.partition_top_k,
+                local_window=cfg.local_window,
+                compute_distill=cfg.router_distill_weight > 0,
+                cosine_temp=cfg.router_cosine_temp,
+                router_bias=cfg.router_bias,
+                ema_source=cfg.centroid_ema_source if cfg.centroid_update == CentroidUpdate.EMA else None,
+                dense_attention=dense_attention,
+            )
         attn_out = rearrange(attn_out, "... n d -> ... (n d)")
         out = jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
         return log_backward_activation(out), stats
+
+
+def sliding_window_mask(mask: AttentionMask | jax.Array, window: int) -> AttentionMask | jax.Array:
+    """Restrict `mask` to each query's last `window` keys, itself included."""
+    if isinstance(mask, AttentionMask):
+        return mask.with_sliding_window(window)
+    positions = jnp.arange(mask.shape[-1])
+    return jnp.logical_and(mask, (positions[:, None] - positions[None, :]) < window)
 
 
 def partition_routing(
@@ -174,6 +328,7 @@ def partition_routing(
     centroids: Float[Array, "Hkv P D"],
     *,
     top_k: int,
+    cosine_temp: float | None = None,
 ) -> PartitionRouting:
     """Assign keys to partitions and pick each query's `top_k` partitions, the way an MoE router picks experts.
 
@@ -183,22 +338,28 @@ def partition_routing(
     their gate logits `q · C / sqrt(D)` and share one selection, so the group reads one set of keys. The gate is a
     softmax over the selected logits only. Everything except the argmax and the top-k choice is differentiable, so
     the centroids and the q and k projections learn through the attention bias built from these.
+
+    With `cosine_temp`, q, k and the centroids are unit-normalized and the scale is `cosine_temp` (the group's gate
+    logit is `cosine_temp` times its mean cosine) instead of `1 / sqrt(D)`.
     """
     batch, seq_len, num_kv_heads, head_dim = k_content.shape
     groups = q_content.shape[2] // num_kv_heads
     n_partitions = centroids.shape[1]
-    scale = 1.0 / math.sqrt(head_dim)
+    key_scale = gate_scale = 1.0 / math.sqrt(head_dim)
 
     centroids = centroids.astype(jnp.float32)
     k_content = k_content.astype(jnp.float32)
     q_content = q_content.astype(jnp.float32).reshape(batch, seq_len, num_kv_heads, groups, head_dim)
+    if cosine_temp is not None:
+        centroids, k_content, q_content = _unit(centroids), _unit(k_content), _unit(q_content)
+        key_scale, gate_scale = cosine_temp, cosine_temp / groups
 
-    key_logits = jnp.einsum("bkhd,hpd->bhkp", k_content, centroids) * scale
+    key_logits = jnp.einsum("bkhd,hpd->bhkp", k_content, centroids) * key_scale
     key_log_probs = jax.nn.log_softmax(key_logits, axis=-1)
     key_partition = jnp.argmax(key_logits, axis=-1)
     key_log_prob = jnp.take_along_axis(key_log_probs, key_partition[..., None], axis=-1)[..., 0]
 
-    gate_logits = jnp.einsum("bqhgd,hpd->bhqp", q_content, centroids) * scale
+    gate_logits = jnp.einsum("bqhgd,hpd->bhqp", q_content, centroids) * gate_scale
     top_logits, top_index = jax.lax.top_k(gate_logits, top_k)
     top_one_hot = jax.nn.one_hot(top_index, n_partitions, dtype=jnp.float32)
     selected = top_one_hot.sum(axis=-2) > 0
@@ -211,6 +372,10 @@ def partition_routing(
         selected=selected,
         log_gates=log_gates,
     )
+
+
+def _unit(x: jax.Array) -> jax.Array:
+    return x * jax.lax.rsqrt(jnp.sum(jnp.square(x), axis=-1, keepdims=True) + 1e-12)
 
 
 def load_balancing_loss(key_partition: Int[Array, "B Hkv K"], key_probs: Float[Array, "B Hkv K P"]) -> jax.Array:
@@ -226,6 +391,44 @@ def load_balancing_loss(key_partition: Int[Array, "B Hkv K"], key_probs: Float[A
     return n_partitions * jnp.mean(jnp.sum(fraction * mean_prob, axis=-1))
 
 
+def centroid_ema_stats(
+    q_content: Float[Array, "B Q Hq D"],
+    k_content: Float[Array, "B K Hkv D"],
+    routing: PartitionRouting,
+    *,
+    source: CentroidEmaSource,
+    cosine: bool,
+) -> CentroidEmaStats:
+    """Sum the routing-space vectors (unit vectors under cosine routing) assigned to each partition.
+
+    A key counts under its partition. A query head counts under its group's top-1 partition, so each query adds one
+    vector per head of the group.
+    """
+    batch, seq_len, num_kv_heads, head_dim = k_content.shape
+    groups = q_content.shape[2] // num_kv_heads
+    n_partitions = routing.key_probs.shape[-1]
+    space = _unit if cosine else (lambda x: x)
+    keys = jax.lax.stop_gradient(space(k_content.astype(jnp.float32)))
+    queries = jax.lax.stop_gradient(space(q_content.astype(jnp.float32)))
+    queries = queries.reshape(batch, seq_len, num_kv_heads, groups, head_dim)
+
+    assign_sum = jnp.zeros((num_kv_heads, n_partitions, head_dim), jnp.float32)
+    assign_count = jnp.zeros((num_kv_heads, n_partitions), jnp.float32)
+    if source != CentroidEmaSource.QUERIES:
+        key_one_hot = jax.nn.one_hot(routing.key_partition, n_partitions, dtype=jnp.float32)
+        assign_sum = assign_sum + jnp.einsum("bhkp,bkhd->hpd", key_one_hot, keys)
+        assign_count = assign_count + key_one_hot.sum(axis=(0, 2))
+    if source != CentroidEmaSource.KEYS:
+        query_one_hot = jax.nn.one_hot(jnp.argmax(routing.gate_logits, axis=-1), n_partitions, dtype=jnp.float32)
+        assign_sum = assign_sum + jnp.einsum("bhqp,bqhgd->hpd", query_one_hot, queries)
+        assign_count = assign_count + groups * query_one_hot.sum(axis=(0, 2))
+    if source == CentroidEmaSource.QUERIES:
+        sample = rearrange(queries[0], "q h g d -> h (q g) d")
+    else:
+        sample = rearrange(keys[0], "k h d -> h k d")
+    return CentroidEmaStats(assign_sum=assign_sum, assign_count=assign_count, sample=sample)
+
+
 def _routed_partition_attention_math(
     q_content: Float[Array, "B Q Hq D"],
     k_content: Float[Array, "B K Hkv D"],
@@ -234,10 +437,14 @@ def _routed_partition_attention_math(
     v: Float[Array, "B K Hkv D"],
     centroids: Float[Array, "Hkv P D"],
     mask: AttentionMask | jax.Array,
+    dense_attention: jax.Array | bool,
     *,
     top_k: int,
     local_window: int,
     compute_distill: bool,
+    cosine_temp: float | None,
+    router_bias: bool,
+    ema_source: CentroidEmaSource | None,
 ) -> tuple[Float[Array, "B Q Hq D"], RoutingStats]:
     batch, seq_len, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[2]
@@ -251,7 +458,7 @@ def _routed_partition_attention_math(
         raise ValueError("routed partition attention needs a boolean mask, not an additive bias")
     allowed = jnp.broadcast_to(allowed, (batch, seq_len, seq_len))[:, None, :, :]
 
-    routing = partition_routing(q_content, k_content, centroids, top_k=top_k)
+    routing = partition_routing(q_content, k_content, centroids, top_k=top_k, cosine_temp=cosine_temp)
     key_one_hot = jax.nn.one_hot(routing.key_partition, n_partitions, dtype=jnp.float32)
     key_selected = jnp.einsum("bhqp,bhkp->bhqk", routing.selected.astype(jnp.float32), key_one_hot) > 0
     key_log_gate = jnp.einsum("bhqp,bhkp->bhqk", routing.log_gates, key_one_hot)
@@ -259,18 +466,22 @@ def _routed_partition_attention_math(
     positions = jnp.arange(seq_len)
     local = (positions[:, None] - positions[None, :]) < local_window
     keep = jnp.logical_and(allowed, jnp.logical_or(key_selected, local))
-
-    # Gated softmax: a routed key's logit gets log(top_k · g_e(q)) + log(P · π_j[e]). The constants center the bias
-    # at 0 for uniform routing, so routed and local keys start on equal footing and full, uniform routing is exactly
-    # dense attention. Local-window keys get no bias, even when their partition is selected: they are read whatever
-    # the router does, so routing neither raises nor lowers them. The router's language-modeling gradient comes
-    # from the routed keys.
-    routed_bias = math.log(top_k) + key_log_gate + math.log(n_partitions) + routing.key_log_prob[:, :, None, :]
-    bias = jnp.where(local, 0.0, routed_bias)
+    # The dense warmup reads every allowed key, with no bias: plain causal attention.
+    keep = jnp.where(dense_attention, allowed, keep)
 
     q = q.reshape(batch, seq_len, num_kv_heads, groups, head_dim) * (1.0 / math.sqrt(head_dim))
     logits = jnp.einsum("bqhgd,bkhd->bhgqk", q, k, preferred_element_type=jnp.float32)
-    routed_logits = jnp.where(keep[:, :, None], logits + bias[:, :, None], _MASKED_LOGIT)
+    if router_bias:
+        # Gated softmax: a routed key's logit gets log(top_k · g_e(q)) + log(P · π_j[e]). The constants center the
+        # bias at 0 for uniform routing, so routed and local keys start on equal footing and full, uniform routing
+        # is exactly dense attention. Local-window keys get no bias, even when their partition is selected: they
+        # are read whatever the router does, so routing neither raises nor lowers them. The router's
+        # language-modeling gradient comes from the routed keys.
+        routed_bias = math.log(top_k) + key_log_gate + math.log(n_partitions) + routing.key_log_prob[:, :, None, :]
+        bias = jnp.where(local, 0.0, routed_bias)
+        bias = jnp.where(dense_attention, 0.0, bias)
+        logits = logits + bias[:, :, None]
+    routed_logits = jnp.where(keep[:, :, None], logits, _MASKED_LOGIT)
     weights = jax.nn.softmax(routed_logits, axis=-1).astype(v.dtype)
     out = jnp.einsum("bhgqk,bkhd->bqhgd", weights, v)
     out = out.reshape(batch, seq_len, num_q_heads, head_dim).astype(v.dtype)
@@ -290,6 +501,10 @@ def _routed_partition_attention_math(
     else:
         distill_loss = jnp.zeros((), dtype=jnp.float32)
 
+    ema = None
+    if ema_source is not None:
+        ema = centroid_ema_stats(q_content, k_content, routing, source=ema_source, cosine=cosine_temp is not None)
+
     fraction = key_one_hot.mean(axis=(0, 2))
     keys_read = keep.sum(axis=-1).astype(jnp.float32)
     keys_allowed = jnp.broadcast_to(allowed, keep.shape).sum(axis=-1).astype(jnp.float32)
@@ -300,6 +515,7 @@ def _routed_partition_attention_math(
         partition_entropy=jnp.mean(-jnp.sum(fraction * jnp.log(jnp.where(fraction > 0, fraction, 1.0)), axis=-1)),
         keys_per_query=jnp.mean(keys_read),
         keys_fraction=jnp.mean(keys_read / jnp.maximum(keys_allowed, 1.0)),
+        ema=ema,
     )
     return out, stats
 
@@ -316,30 +532,42 @@ def routed_partition_attention(
     top_k: int,
     local_window: int,
     compute_distill: bool = False,
+    cosine_temp: float | None = None,
+    router_bias: bool = True,
+    ema_source: CentroidEmaSource | None = None,
+    dense_attention: jax.Array | bool = False,
 ) -> tuple[Float[Array, "B Q Hq D"], RoutingStats]:
     """Causal attention where each query reads its local window plus the keys of its `top_k` partitions.
 
-    `q_content` and `k_content` are the pre-RoPE projections the router reads; `q` and `k` are the RoPE'd ones the
-    attention logits use. This materializes the full [Q, K] logits, so it costs as much as dense reference
-    attention. The sparsity is in the math only; saving compute and KV reads needs a gather or block-sparse kernel.
+    `q_content` and `k_content` are the vectors the router reads (the pre-RoPE projections); `q` and `k` are the ones
+    the attention logits use. With `ema_source`, the stats carry the batch's vectors per partition for the EMA
+    centroid step. `dense_attention` reads every allowed key with no bias instead. This materializes the full
+    [Q, K] logits, so it costs as much as dense reference attention. The sparsity is in the math only; saving
+    compute and KV reads needs a gather or block-sparse kernel.
     """
     if q.shape[1] != k.shape[1]:
         raise ValueError("routed partition attention is self-attention: q and k need the same sequence length")
     fn = functools.partial(
-        _routed_partition_attention_math, top_k=top_k, local_window=local_window, compute_distill=compute_distill
+        _routed_partition_attention_math,
+        top_k=top_k,
+        local_window=local_window,
+        compute_distill=compute_distill,
+        cosine_temp=cosine_temp,
+        router_bias=router_bias,
+        ema_source=ema_source,
     )
+    # A traced dense_attention must enter auto_axes as an argument, not a closure, so its mesh matches.
+    dense_attention = jnp.asarray(dense_attention, dtype=jnp.bool_)
     out_sharding = named_sharding_of(q)
     if out_sharding is None:
-        return fn(q_content, k_content, q, k, v, centroids, mask)
+        return fn(q_content, k_content, q, k, v, centroids, mask, dense_attention)
     # As in reference attention: explicit axes cannot infer every contraction layout, so run under Auto axes
-    # and pin the output layout. The stats are replicated scalars.
-    scalar_sharding = NamedSharding(out_sharding.mesh, P())
-    stats_sharding = RoutingStats(*([scalar_sharding] * len(RoutingStats._fields)))
+    # and pin the output layout. The stats are replicated.
     # pyrefly: ignore[bad-assignment]  # auto_axes's decorator overload erases the wrapped signature
     wrapped: Callable[..., tuple[Float[Array, "B Q Hq D"], RoutingStats]] = auto_axes(
-        fn, out_sharding=(out_sharding, stats_sharding)
+        fn, out_sharding=(out_sharding, NamedSharding(out_sharding.mesh, P()))
     )
-    return wrapped(q_content, k_content, q, k, v, centroids, mask)
+    return wrapped(q_content, k_content, q, k, v, centroids, mask, dense_attention)
 
 
 class MLP(eqx.Module):
@@ -388,21 +616,21 @@ class Block(eqx.Module):
     mlp: MLP
 
     @staticmethod
-    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray) -> "Block":
+    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray, layer_index: int) -> "Block":
         attn_key, mlp_key = random.split(key, 2)
         return Block(
             rms_attn=RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps),
-            attn=CausalSelfAttention.init(cfg, key=attn_key),
+            attn=CausalSelfAttention.init(cfg, key=attn_key, layer_index=layer_index),
             rms_mlp=RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps),
             mlp=MLP.init(cfg, key=mlp_key),
         )
 
     @named_call
     def __call__(
-        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array
-    ) -> tuple[Float[Array, "B S D"], RoutingStats]:
+        self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array, dense_attention: jax.Array | bool = False
+    ) -> tuple[Float[Array, "B S D"], RoutingStats | None]:
         x = trace_backward_activation(x, "resid_in")
-        attn_out, stats = self.attn(self.rms_attn(x), mask)
+        attn_out, stats = self.attn(self.rms_attn(x), mask, dense_attention)
         x = x + attn_out
         x = trace_backward_activation(x, "resid_post_attn")
         x = x + self.mlp(self.rms_mlp(x))
@@ -423,7 +651,7 @@ class Transformer(eqx.Module):
             _init_weight(embed_key, (cfg.vocab_size, cfg.hidden_dim), cfg.initializer_std), Pembed_vocab
         )
         output_proj = reshard(_init_weight(out_key, (cfg.hidden_dim, cfg.vocab_size), cfg.initializer_std), Plm_head)
-        blocks = tuple(Block.init(cfg, key=layer_key) for layer_key in block_keys)
+        blocks = tuple(Block.init(cfg, key=layer_key, layer_index=i) for i, layer_key in enumerate(block_keys))
         final_norm = RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps)
         return Transformer(
             token_embed=token_embed,
@@ -438,8 +666,9 @@ class Transformer(eqx.Module):
         self,
         token_ids: Int[Array, "B S"],
         mask: AttentionMask | jax.Array | None = None,
-    ) -> tuple[Float[Array, "B S D"], RoutingStats]:
-        """Return the final hidden states and the router stats, stacked over layers."""
+        dense_attention: jax.Array | bool = False,
+    ) -> tuple[Float[Array, "B S D"], RoutingStats | None]:
+        """Return the final hidden states and the router stats stacked over the sparse layers (None without any)."""
         if mask is None:
             mask = AttentionMask.causal()
 
@@ -450,12 +679,15 @@ class Transformer(eqx.Module):
         for i, block in enumerate(self.blocks):
             with jax.named_scope(f"block_{i}"):
                 block_fn = block if is_backward_flow_active() else eqx.filter_checkpoint(block)
-                hidden, stats = block_fn(hidden, mask)
-                layer_stats.append(stats)
+                hidden, stats = block_fn(hidden, mask, dense_attention)
+                if stats is not None:
+                    layer_stats.append(stats)
         with jax.named_scope("final_norm"):
             hidden = self.final_norm(hidden)
             hidden = log_backward_activation(hidden)
-        return hidden, RoutingStats(*(jnp.stack(values) for values in zip(*layer_stats, strict=True)))
+        if not layer_stats:
+            return hidden, None
+        return hidden, jax.tree.map(lambda *values: jnp.stack(values), *layer_stats)
 
     @named_call
     def logits(
@@ -477,12 +709,15 @@ class Transformer(eqx.Module):
         loss_dtype: jnp.dtype = jnp.float32,
         loss_implementation: str | tuple[str, ...] | None = None,
         return_router_metrics: bool = False,
-    ) -> jax.Array | tuple[jax.Array, dict[str, jax.Array]]:
+        dense_attention: jax.Array | bool = False,
+    ) -> jax.Array | tuple[jax.Array, tuple[dict[str, jax.Array], RoutingStats | None]]:
         """Compute next-token cross-entropy plus the router losses for a batch.
 
         The router losses are added to reduced losses only; `reduction="none"` returns per-position cross-entropy.
+        With `return_router_metrics`, also return the router metrics and the stacked stats the EMA centroid step
+        reads. `dense_attention` is the dense warmup.
         """
-        hidden, stats = self(token_ids, mask=mask)
+        hidden, stats = self(token_ids, mask=mask, dense_attention=dense_attention)
         labels = jnp.pad(token_ids[:, 1:], ((0, 0), (0, 1))).astype(jnp.int32)
         if loss_weight is not None:
             loss_weight = loss_weight.astype(loss_dtype)
@@ -497,27 +732,78 @@ class Transformer(eqx.Module):
             dtype=loss_dtype,
             implementation=loss_implementation,
         )
-        aux_loss = self.config.router_aux_weight * jnp.mean(stats.load_balancing_loss)
-        aux_loss = aux_loss + self.config.router_distill_weight * jnp.mean(stats.distill_loss)
+        aux_loss = jnp.zeros((), dtype=jnp.float32)
+        if stats is not None:
+            aux_loss = self.config.router_aux_weight * jnp.mean(stats.load_balancing_loss)
+            aux_loss = aux_loss + self.config.router_distill_weight * jnp.mean(stats.distill_loss)
         loss = cross_entropy_loss + aux_loss if reduction != "none" else cross_entropy_loss
         if not return_router_metrics:
             return loss
-        return loss, _router_metrics(stats, cross_entropy_loss=cross_entropy_loss, aux_loss=aux_loss)
+        metrics = _router_metrics(
+            stats, self.config.sparse_layers, cross_entropy_loss=cross_entropy_loss, aux_loss=aux_loss
+        )
+        return loss, (metrics, stats)
 
 
-def _router_metrics(stats: RoutingStats, *, cross_entropy_loss: jax.Array, aux_loss: jax.Array) -> dict[str, jax.Array]:
-    metrics = {
-        "train/cross_entropy_loss": cross_entropy_loss,
-        "train/router/aux_loss_weighted": aux_loss,
+def _router_metrics(
+    stats: RoutingStats | None,
+    sparse_layers: tuple[int, ...],
+    *,
+    cross_entropy_loss: jax.Array,
+    aux_loss: jax.Array,
+) -> dict[str, jax.Array]:
+    metrics = {"train/cross_entropy_loss": cross_entropy_loss, "train/router/aux_loss_weighted": aux_loss}
+    if stats is None:
+        return metrics
+    metrics |= {
         "train/router/load_balancing_loss": jnp.mean(stats.load_balancing_loss),
         "train/router/distill_loss": jnp.mean(stats.distill_loss),
         "train/router/keys_per_query": jnp.mean(stats.keys_per_query),
         "train/router/keys_fraction": jnp.mean(stats.keys_fraction),
     }
-    for name, values in stats._asdict().items():
-        for i in range(values.shape[0]):
-            metrics[f"train/router/layer_{i}/{name}"] = values[i]
+    for name in _SCALAR_STATS:
+        values = getattr(stats, name)
+        for row, layer in enumerate(sparse_layers):
+            metrics[f"train/router/layer_{layer}/{name}"] = values[row]
     return metrics
+
+
+def update_centroids(
+    model: Transformer, previous: Transformer, stats: RoutingStats | None, *, step: jax.Array
+) -> Transformer:
+    """Set the centroids after an optimizer step from `previous` (the params before it) and this batch's stats.
+
+    Gradient-trained centroids keep the optimizer's update. Frozen and EMA centroids get no gradient, but weight
+    decay would still move them, so they restart from `previous`. An EMA centroid then moves to
+    `decay * c + (1 - decay) * mean(assigned vectors)`, a running k-means step; a partition assigned fewer than
+    `centroid_reseed_fraction` of its uniform share is re-seeded with a random vector of the batch. Only the training
+    step calls this, on training batches, so evaluation never moves the centroids.
+    """
+    cfg = model.config
+    if cfg.centroid_update == CentroidUpdate.GRADIENT:
+        return model
+    blocks = list(model.blocks)
+    for row, layer in enumerate(cfg.sparse_layers):
+        centroids = previous.blocks[layer].attn.centroids
+        assert centroids is not None
+        if cfg.centroid_update == CentroidUpdate.EMA:
+            assert stats is not None and stats.ema is not None
+            old = centroids.astype(jnp.float32)
+            count = stats.ema.assign_count[row]
+            mean = stats.ema.assign_sum[row] / jnp.maximum(count, 1.0)[..., None]
+            decay = cfg.centroid_ema_decay
+            new = jnp.where(count[..., None] > 0, decay * old + (1 - decay) * mean, old)
+            sample = stats.ema.sample[row]
+            key = random.fold_in(random.fold_in(random.key(_CENTROID_RESEED_SEED), step), layer)
+            index = random.randint(key, old.shape[:2], 0, sample.shape[1])
+            reseed = jnp.take_along_axis(sample, index[..., None], axis=1)
+            dead = count < cfg.centroid_reseed_fraction * count.sum(axis=-1, keepdims=True) / old.shape[1]
+            new = jnp.where(dead[..., None], reseed, new)
+            if cfg.router_cosine_temp is not None:
+                new = _unit(new)
+            centroids = new.astype(centroids.dtype)
+        blocks[layer] = eqx.tree_at(lambda block: block.attn.centroids, blocks[layer], centroids)
+    return eqx.tree_at(lambda m: m.blocks, model, tuple(blocks))
 
 
 def _init_weight(key: PRNGKeyArray, shape: tuple[int, ...], std: float) -> Float[Array, "..."]:
@@ -549,13 +835,20 @@ __all__ = [
     "MLP",
     "Block",
     "CausalSelfAttention",
+    "CentroidEmaSource",
+    "CentroidEmaStats",
+    "CentroidUpdate",
     "GrugModelConfig",
+    "LayerMode",
     "PartitionRouting",
     "RMSNorm",
     "RoutingStats",
     "Transformer",
+    "centroid_ema_stats",
     "debug_mesh_and_token_pspec",
     "load_balancing_loss",
     "partition_routing",
     "routed_partition_attention",
+    "sliding_window_mask",
+    "update_centroids",
 ]

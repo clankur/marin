@@ -1,21 +1,29 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import jmp
 import numpy as np
 import optax
+import pytest
+from levanter.data.text.examples import GrugLmExample
 from levanter.grug.attention import AttentionMask, reference_attention
 from levanter.grug.sharding import compact_grug_mesh
 
 from experiments.grug.routed_partitions.model import (
+    CentroidEmaSource,
+    CentroidUpdate,
     GrugModelConfig,
     Transformer,
     load_balancing_loss,
     partition_routing,
     routed_partition_attention,
 )
+from experiments.grug.routed_partitions.train import _make_train_step, initial_state
 
 BATCH = 2
 SEQ_LEN = 16
@@ -231,7 +239,7 @@ def test_routed_partitions_model_trains():
 
         @eqx.filter_jit
         def step(model, opt_state):
-            (loss, metrics), grads = eqx.filter_value_and_grad(
+            (loss, (metrics, _)), grads = eqx.filter_value_and_grad(
                 lambda m: m.next_token_loss(tokens, weights, return_router_metrics=True), has_aux=True
             )(model)
             updates, opt_state = optimizer.update(grads, opt_state, model)
@@ -245,3 +253,107 @@ def test_routed_partitions_model_trains():
     assert np.all(np.isfinite(losses))
     assert losses[-1] < 0.5 * losses[0], losses
     assert 0 < float(metrics["train/router/keys_fraction"]) < 1
+
+
+# Two layers: a local RoPE window layer, then a global NoPE layer with EMA cosine routing, as in the launch arms.
+_LAYERED_CONFIG = GrugModelConfig(
+    vocab_size=64,
+    hidden_dim=32,
+    intermediate_dim=64,
+    num_layers=2,
+    num_heads=4,
+    num_kv_heads=1,
+    max_seq_len=32,
+    n_partitions=4,
+    partition_top_k=2,
+    local_window=4,
+    router_cosine_temp=10.0,
+    router_key_prev_token=True,
+    router_bias=False,
+    centroid_update=CentroidUpdate.EMA,
+    centroid_ema_source=CentroidEmaSource.QUERIES,
+    centroid_reseed_fraction=0.1,
+    layer_pattern="LG",
+    sliding_window=4,
+)
+
+
+def test_dense_attention_reads_every_allowed_key_unbiased():
+    q_content, k_content, q, k, v, centroids = _inputs()
+    mask = AttentionMask.causal()
+    dense = reference_attention(q, k, v, mask, logits_dtype=jnp.float32)
+    routed, stats = routed_partition_attention(
+        q_content, k_content, q, k, v, centroids, mask, top_k=1, local_window=2, dense_attention=jnp.asarray(True)
+    )
+    np.testing.assert_allclose(routed, dense, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(stats.keys_fraction, 1.0)
+
+
+def test_layer_pattern_routes_only_global_layers():
+    with jax.set_mesh(compact_grug_mesh()):
+        routed = Transformer.init(_LAYERED_CONFIG, key=jax.random.key(0))
+        dense = Transformer.init(dataclasses.replace(_LAYERED_CONFIG, route_global=False), key=jax.random.key(0))
+    assert routed.blocks[0].attn.centroids is None
+    assert routed.blocks[1].attn.centroids is not None
+    assert all(block.attn.centroids is None and block.attn.w_prev is None for block in dense.blocks)
+
+    # A dense G layer is plain causal attention with no positional encoding.
+    attn = dense.blocks[1].attn
+    x = jax.random.normal(jax.random.key(2), (2, 16, _LAYERED_CONFIG.hidden_dim))
+    head_dim = _LAYERED_CONFIG.inferred_head_dim
+
+    def heads(w):
+        return (x @ np.asarray(w)).reshape(2, 16, -1, head_dim)
+
+    expected = reference_attention(
+        heads(attn.w_q), heads(attn.w_k), heads(attn.w_v), AttentionMask.causal(), logits_dtype=jnp.float32
+    )
+    with jax.set_mesh(compact_grug_mesh()):
+        out, stats = attn(x, AttentionMask.causal())
+    assert stats is None
+    np.testing.assert_allclose(out, expected.reshape(2, 16, -1) @ np.asarray(attn.w_o), rtol=1e-5, atol=1e-6)
+
+
+def test_layered_model_does_not_read_future_tokens():
+    tokens = jax.random.randint(jax.random.key(1), (2, 32), 0, _LAYERED_CONFIG.vocab_size)
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(_LAYERED_CONFIG, key=jax.random.key(0))
+        logits = eqx.filter_jit(lambda m, t: m.logits(t))
+        base = logits(model, tokens)
+        for position in (0, 5, 17, 30):
+            noise = jax.random.randint(jax.random.key(position), tokens.shape, 0, _LAYERED_CONFIG.vocab_size)
+            perturbed = jnp.where(jnp.arange(32) > position, noise, tokens)
+            out = logits(model, perturbed)
+            np.testing.assert_array_equal(out[:, : position + 1], base[:, : position + 1])
+            assert not np.array_equal(out[:, position + 1 :], base[:, position + 1 :])
+
+
+@pytest.mark.parametrize("update", list(CentroidUpdate))
+def test_train_step_moves_centroids_only_by_their_update_rule(update):
+    config = dataclasses.replace(_LAYERED_CONFIG, centroid_update=update, dense_warmup_steps=1)
+    tokens = jax.random.randint(jax.random.key(1), (2, config.max_seq_len), 0, config.vocab_size)
+    batch = GrugLmExample(
+        tokens=tokens, loss_weight=jnp.ones(tokens.shape, jnp.float32), attn_mask=AttentionMask.causal()
+    )
+    # Weight decay moves a weight even with a zero gradient, so it would move frozen centroids if they were not
+    # restored.
+    optimizer = optax.adamw(1e-2, weight_decay=0.1)
+    mp = jmp.get_policy("f32")
+    with jax.set_mesh(compact_grug_mesh()):
+        state = initial_state(config, optimizer=optimizer, mp=mp, key=jax.random.key(0), ema_beta=None)
+        init = np.asarray(state.params.blocks[1].attn.centroids)
+        train_step = _make_train_step(optimizer, mp, z_loss_weight=0.0, ema_beta=None)
+        keys_read = []
+        for _ in range(2):
+            state, metrics, _ = train_step(state, batch)
+            keys_read.append(float(metrics["train/router/keys_fraction"]))
+        centroids = np.asarray(state.params.blocks[1].attn.centroids)
+
+    # Step 0 is the dense warmup, step 1 routes.
+    assert keys_read[0] == 1.0 > keys_read[1]
+    if update == CentroidUpdate.FROZEN:
+        np.testing.assert_array_equal(centroids, init)
+    else:
+        assert not np.allclose(centroids, init)
+    if update == CentroidUpdate.EMA:
+        np.testing.assert_allclose(np.linalg.norm(centroids, axis=-1), 1.0, rtol=1e-5)

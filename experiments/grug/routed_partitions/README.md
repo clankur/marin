@@ -6,14 +6,15 @@ are, and the router learns from the language-modeling loss.
 
 The partitions resemble the content clusters of the Routing Transformer
 ([Roy et al., 2021](https://arxiv.org/abs/2003.05997)), where queries and keys attend within shared k-means clusters.
-Here the centroids are model parameters trained by gradient: a gated softmax passes the cross-entropy gradient to
-them, and a Switch-style loss balances the keys across partitions. Each query also reads several partitions plus a
-local window.
+The centroids are either model parameters trained by gradient, where a gated softmax passes the cross-entropy
+gradient to them and a Switch-style loss balances the keys across partitions, or a running k-means (EMA) of the
+queries or keys of the training batches, or fixed at their random init. Each query also reads several partitions plus
+a local window.
 
 ## Mechanism
 
-Each KV head has `n_partitions` learned centroids `C`. Routing reads the pre-RoPE q and k, so it depends on content
-only. The attention logits use the RoPE'd q and k as usual.
+Each KV head has `n_partitions` centroids `C`. Routing reads the pre-RoPE q and k, so it depends on content only.
+The attention logits use the RoPE'd q and k as usual.
 
 - **Keys.** Key `j` has soft membership `π_j = softmax(k_j · C / sqrt(D))` and joins partition `e(j) = argmax π_j`.
   A key's partition depends on that key alone, so routing cannot carry information from later positions.
@@ -35,31 +36,80 @@ only. The attention logits use the RoPE'd q and k as usual.
 - With `partition_top_k == n_partitions` and uniform routing (for example zero centroids), the result equals dense
   causal attention.
 
-Routing is hard from step 0, so training and evaluation see the same attention.
+Routing is hard from step 0 unless `dense_warmup_steps` is set, and evaluation always routes.
+
+### Router options
+
+- **Cosine routing.** `router_cosine_temp` unit-normalizes q, k and the centroids and scales their dot products by the
+  temperature, so no centroid wins on norm alone.
+- **No routing bias.** `router_bias=False` drops the gated-softmax bias: the routing is a pure mask, and attention over
+  the keys read is plain softmax attention.
+- **Previous-token routing key.** `router_key_prev_token` adds a learned projection of the previous position's block
+  input to the routing key, so a key can be filed under the token before it.
+- **Dense warmup.** For the first `dense_warmup_steps` training steps, routed layers read every allowed key with no
+  bias. Only the training step applies it.
+
+### Centroid updates
+
+`centroid_update` sets how the centroids change:
+
+- `gradient` (default): the optimizer trains them through the routing bias and the load-balancing loss.
+- `ema`: no gradient. After each optimizer step, the training step moves every centroid to
+  `decay * c + (1 - decay) * mean(assigned)`, a running k-means step over the training batch
+  (`model.update_centroids`). `centroid_ema_source` picks the vectors: keys under their partition, query heads under
+  their group's top-1 partition, or both. With queries only, the centroids cluster the queries and a key joins the
+  query cluster that scores it highest. A partition assigned less than `centroid_reseed_fraction` of its uniform share
+  is re-seeded with a random vector of the batch's first sequence.
+- `frozen`: no gradient, no EMA, and no weight decay. The centroids stay at their random init, a control for whether
+  learning the routing matters.
+
+Frozen and EMA centroids restart from their pre-step values after each optimizer step, since weight decay moves a
+weight even with zero gradient. Evaluation runs the model only, so it never moves the centroids.
+
+## Layer layout
+
+`layer_pattern` interleaves local and global layers, one letter per layer. `L` layers use RoPE and causal attention
+over the last `sliding_window` keys. `G` layers use no positional encoding (NoPE) and routed partition attention over
+the whole prefix, or dense causal attention with `route_global=False`. Only routed layers carry centroids, router
+losses and router metrics, so a dense G layer is plain dense attention. Without `layer_pattern`, every layer is a RoPE
+routed layer.
 
 ## Knobs
 
-| Field | Launch default | Meaning |
+| Field | Learned-centroid arm | Meaning |
 | --- | --- | --- |
 | `n_partitions` | 16 | centroids per KV head |
-| `partition_top_k` | 2 | partitions each query reads |
-| `local_window` | 128 | recent keys every query reads, itself included |
+| `partition_top_k` | 4 | partitions each query reads |
+| `local_window` | 32 | recent keys every query reads, itself included |
 | `router_aux_weight` | 1e-2 | load-balancing loss weight |
 | `router_distill_weight` | 0 | distillation KL weight; 0 turns it off |
+| `router_cosine_temp` | 10 | cosine routing temperature; None routes on scaled dot products |
+| `router_key_prev_token` | False | add the previous position to the routing key |
+| `router_bias` | False | gated-softmax bias on routed keys |
+| `centroid_update` | `ema` | `gradient`, `ema` or `frozen` |
+| `centroid_ema_decay` | 0.99 | EMA decay |
+| `centroid_ema_source` | `queries` | `keys`, `queries` or `queries_and_keys` |
+| `centroid_reseed_fraction` | 0.1 | dead-partition threshold, as a share of the uniform load |
+| `dense_warmup_steps` | 1000 | training steps of dense attention in routed layers |
+| `layer_pattern` | `LGLGLG` | L and G layers |
+| `route_global` | True | route the G layers; False makes them dense |
+| `sliding_window` | 32 | keys each L-layer query reads |
 
-With `partition_top_k=1` the renormalized gate is always 1, so the query side of the router gets no gradient from
-the attention and only the key memberships learn. Use 2 or more.
+With gradient-trained centroids and `partition_top_k=1`, the renormalized gate is always 1, so the query side of the
+router gets no gradient from the attention and only the key memberships learn. Use 2 or more.
 
-At 4096 tokens with balanced partitions, a query at position `i` reads about `min(i + 1, 128) + (i + 1 - 128) / 8`
-keys: 624 at the end of the sequence and 366 on average, about 18% of the causal keys. The real number depends on
-how evenly keys spread over partitions, so the trainer logs it.
+At 4096 tokens with balanced partitions, a query at position `i` of the learned-centroid arm reads
+`min(i + 1, 32) + (i + 1 - 32) / 4` keys: 536 on average and 1048 at the end of the sequence. The real number depends
+on how evenly keys spread over partitions, so the trainer logs it. Each query also scores the 16 centroids.
 
 ## Metrics
 
 Besides the base metrics, the train step logs `train/cross_entropy_loss` and, under `train/router/`, the weighted
-auxiliary loss, the load-balancing and distillation losses, and the mean keys read per query (`keys_per_query`, and
-`keys_fraction` as a share of the causal keys). Per layer it also logs the largest partition's share of keys
-(`max_partition_fraction`) and the entropy of the partition shares (`partition_entropy`; `log P` is uniform).
+auxiliary loss, the load-balancing and distillation losses, and the mean keys read per query over the routed layers
+(`keys_per_query`, and `keys_fraction` as a share of the causal keys). Per routed layer `i` it also logs these under
+`layer_{i}/`, with the largest partition's share of keys (`max_partition_fraction`) and the entropy of the partition
+shares (`partition_entropy`; `log P` is uniform). During the dense warmup the key counts are those of dense
+attention.
 
 ## Cost
 
@@ -69,6 +119,10 @@ and KV reads needs a gather or block-sparse kernel that reads each query's parti
 with the data, so such a kernel needs variable-length segments or a capacity limit.
 
 ## Launch
+
+`launch.py` builds three arms of the L/G sparse-attention comparison, which differ only in the G layers: dense MQA
+(`dense-mqa`), EMA query-built centroids (`partitions-ema`) and frozen random centroids (`partitions-frozen`). The
+routed-KV and NSA arms launch from their own variants.
 
 ```bash
 uv run python experiments/grug/routed_partitions/launch.py --version dev --run
