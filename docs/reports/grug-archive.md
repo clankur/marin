@@ -82,7 +82,7 @@ goes stale on the next commit.
 - Path: `experiments/grug/routed_kv/`
 - Origin: base
 - Status: active
-- Purpose: MoE-style routed KV attention; each query attends to its own block plus its top-scoring earlier KV blocks, scored by mean attention logit, with no router parameters or auxiliary loss.
+- Purpose: MoE-style routed KV attention; each query attends to its own block plus its top-scoring earlier KV blocks, scored by mean attention logit, with no router parameters or auxiliary loss. `layer_pattern` interleaves local RoPE sliding-window layers with global NoPE routed layers.
 
 ### grugformer-vs-hackable-125m
 - Path: `experiments/speedrun/grugformer_vs_hackable_125m/grugformer_vs_hackable_125m.py`

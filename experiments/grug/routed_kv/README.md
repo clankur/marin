@@ -6,9 +6,8 @@ whole context.
 
 The design follows MoBA, Mixture of Block Attention ([Lu et al., 2025](https://arxiv.org/abs/2502.13189)):
 parameter-free top-k gating over KV blocks by mean key, with the query's own block always attended. It differs from
-MoBA in three ways. The query heads of a GQA group share one block selection instead of selecting per head. Every layer
-is routed, with no full-attention layers mixed in. And the routed attention is masked dense math rather than a
-block-sparse FlashAttention kernel.
+MoBA in two ways. The query heads of a GQA group share one block selection instead of selecting per head. And the
+routed attention is masked dense math rather than a block-sparse FlashAttention kernel.
 
 ## Mechanism
 
@@ -21,22 +20,35 @@ group sum their scores and share one selection, so a group reads one set of KV b
   the language-modeling loss through the attention over the selected blocks, and the router scores with that same q
   and k.
 - Routing is hard from step 0, so training and evaluation see the same attention.
-- Scores use the RoPE'd q and k, so relative position is part of the score.
+- In RoPE layers, scores use the RoPE'd q and k, so relative position is part of the score.
 - A query's own block is always selected. Its mean key includes keys after the query, and keeping it out of the
   ranking keeps that future information out of the choice of the other blocks.
 - Blocks with no key the base mask allows (future blocks, other packed documents) are never selected.
 - With `kv_top_k * kv_block_size` at least the sequence length, the result equals dense causal attention.
 
-The launch default, blocks of 128 with `kv_top_k=4` at 4096 tokens, reads at most 512 keys per query.
+## Layer layout
+
+`layer_pattern` interleaves local and global layers, one letter per layer. `L` layers use RoPE and causal attention
+over the last `sliding_window` keys. `G` layers use no positional encoding (NoPE) and routed KV attention over the
+whole prefix, or dense causal attention with `route_global=False`. Without `layer_pattern`, every layer is a RoPE
+routed layer.
+
+The launch routes the G layers of `LGLGLG` with blocks of 128 and `kv_top_k=5`. At 4096 tokens a query at position
+`i` reads its own block up to itself plus `min(4, i // 128)` earlier blocks: 536.5 keys on average and 640 at the end
+of the sequence. Each query also scores the mean key of every earlier block.
 
 ## Cost
 
 `routed_kv_attention` materializes the full `[Q, K]` logits and masks them, so it costs as much as dense reference
 attention in both FLOPs and memory. The sparsity is only in the math. Saving compute and KV reads needs a block-sparse
 kernel that takes the per-query block indices. Splash attention's masks are static, so it does not apply as is. The
-default block size of 128 matches Splash's block size so that such a kernel can tile the same way.
+launch block size of 128 matches Splash's block size so that such a kernel can tile the same way.
 
 ## Launch
+
+`launch.py` builds the routed-KV arm (`routed-kv`) of the L/G sparse-attention comparison. The dense baseline and the
+routed-partition arms launch from `experiments/grug/routed_partitions/launch.py`, the NSA arm from
+`experiments/grug/nsa/launch.py`.
 
 ```bash
 uv run python experiments/grug/routed_kv/launch.py --version dev --run

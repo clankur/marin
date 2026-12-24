@@ -1,6 +1,8 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -141,3 +143,51 @@ def test_routed_model_trains():
 
     assert np.all(np.isfinite(losses))
     assert losses[-1] < 0.5 * losses[0], losses
+
+
+# Two layers: a local RoPE window layer, then a global NoPE routed layer.
+_LAYERED_CONFIG = GrugModelConfig(
+    vocab_size=64,
+    hidden_dim=32,
+    intermediate_dim=64,
+    num_layers=2,
+    num_heads=4,
+    num_kv_heads=1,
+    max_seq_len=32,
+    kv_block_size=4,
+    kv_top_k=2,
+    layer_pattern="LG",
+    sliding_window=4,
+)
+
+
+def test_dense_global_layer_is_causal_attention_without_rope():
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(dataclasses.replace(_LAYERED_CONFIG, route_global=False), key=jax.random.key(0))
+    attn = model.blocks[1].attn
+    x = jax.random.normal(jax.random.key(2), (2, 16, _LAYERED_CONFIG.hidden_dim))
+    head_dim = _LAYERED_CONFIG.inferred_head_dim
+
+    def heads(w):
+        return (x @ np.asarray(w)).reshape(2, 16, -1, head_dim)
+
+    expected = reference_attention(
+        heads(attn.w_q), heads(attn.w_k), heads(attn.w_v), AttentionMask.causal(), logits_dtype=jnp.float32
+    )
+    with jax.set_mesh(compact_grug_mesh()):
+        out = attn(x, AttentionMask.causal())
+    np.testing.assert_allclose(out, expected.reshape(2, 16, -1) @ np.asarray(attn.w_o), rtol=1e-5, atol=1e-6)
+
+
+def test_layered_model_does_not_read_future_tokens():
+    tokens = jax.random.randint(jax.random.key(1), (2, 32), 0, _LAYERED_CONFIG.vocab_size)
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(_LAYERED_CONFIG, key=jax.random.key(0))
+        logits = eqx.filter_jit(lambda m, t: m.logits(t))
+        base = logits(model, tokens)
+        for position in (0, 5, 17, 30):
+            noise = jax.random.randint(jax.random.key(position), tokens.shape, 0, _LAYERED_CONFIG.vocab_size)
+            perturbed = jnp.where(jnp.arange(32) > position, noise, tokens)
+            out = logits(model, perturbed)
+            np.testing.assert_array_equal(out[:, : position + 1], base[:, : position + 1])
+            assert not np.array_equal(out[:, position + 1 :], base[:, position + 1 :])

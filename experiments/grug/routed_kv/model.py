@@ -6,6 +6,7 @@ import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
 import equinox as eqx
 import jax
@@ -22,13 +23,22 @@ from levanter.analysis.backward_flow import (
     trace_backward_activation,
     trace_grads,
 )
-from levanter.grug.attention import AttentionMask, RotaryConfig, apply_rotary_embedding
+from levanter.grug.attention import AttentionMask, RotaryConfig, apply_rotary_embedding, attention
 from levanter.grug.loss import fused_linear_softmax_cross_entropy_loss
 from levanter.grug.sharding import Pbatch, Pembed_vocab, Plm_head, Plogits, unshard
 from levanter.kernels.pallas.autotune_utils import named_sharding_of
 
 # Fill for masked attention logits; finite so a fully masked (padding) row still softmaxes without NaNs.
 _MASKED_LOGIT = -1e9
+
+
+class LayerMode(StrEnum):
+    """The attention a layer runs."""
+
+    SPARSE = "sparse"
+    """Routed KV attention."""
+    DENSE = "dense"
+    SLIDING_WINDOW = "sliding_window"
 
 
 @dataclass(frozen=True)
@@ -51,9 +61,21 @@ class GrugModelConfig:
     # sequence length this is exactly dense causal attention.
     kv_block_size: int = 128
     kv_top_k: int = 4
+    # Interleaved local and global layers, one letter per layer. "L": RoPE and causal attention over the last
+    # `sliding_window` keys. "G": no positional encoding (NoPE) and routed KV attention over the whole prefix, or
+    # dense causal attention if not `route_global`. None makes every layer a RoPE routed KV layer.
+    layer_pattern: str | None = None
+    route_global: bool = True
+    sliding_window: int = 32
 
     def __post_init__(self) -> None:
         _ = self.inferred_head_dim
+        if self.layer_pattern is not None and (
+            len(self.layer_pattern) != self.num_layers or set(self.layer_pattern) - {"L", "G"}
+        ):
+            raise ValueError(f"layer_pattern needs one L or G per layer, got {self.layer_pattern!r}")
+        if self.sliding_window <= 0:
+            raise ValueError(f"sliding_window must be positive, got {self.sliding_window}")
         if self.kv_block_size <= 0:
             raise ValueError(f"kv_block_size must be positive, got {self.kv_block_size}")
         if self.kv_top_k <= 0:
@@ -75,6 +97,16 @@ class GrugModelConfig:
             )
         return self.hidden_dim // self.num_heads
 
+    def layer_mode(self, layer_index: int) -> LayerMode:
+        if self.layer_pattern is None:
+            return LayerMode.SPARSE
+        if self.layer_pattern[layer_index] == "L":
+            return LayerMode.SLIDING_WINDOW
+        return LayerMode.SPARSE if self.route_global else LayerMode.DENSE
+
+    def uses_rope(self, layer_index: int) -> bool:
+        return self.layer_pattern is None or self.layer_pattern[layer_index] == "L"
+
 
 class CausalSelfAttention(eqx.Module):
     w_q: jax.Array
@@ -82,9 +114,10 @@ class CausalSelfAttention(eqx.Module):
     w_v: jax.Array
     w_o: jax.Array
     cfg: GrugModelConfig = eqx.field(static=True)
+    layer_index: int = eqx.field(static=True)
 
     @staticmethod
-    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray) -> "CausalSelfAttention":
+    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray, layer_index: int) -> "CausalSelfAttention":
         k_q, k_k, k_v, k_o = random.split(key, 4)
         d_model, n_heads, n_kv_heads, head_dim = cfg.hidden_dim, cfg.num_heads, cfg.num_kv_heads, cfg.inferred_head_dim
         return CausalSelfAttention(
@@ -93,21 +126,38 @@ class CausalSelfAttention(eqx.Module):
             w_v=reshard(_init_weight(k_v, (d_model, n_kv_heads * head_dim), cfg.initializer_std), P("data", "model")),
             w_o=reshard(_init_weight(k_o, (n_heads * head_dim, d_model), cfg.initializer_std), P("model", "data")),
             cfg=cfg,
+            layer_index=layer_index,
         )
 
     @trace_grads
     @named_call
     def __call__(self, x: Float[Array, "B S D"], mask: AttentionMask | jax.Array) -> Float[Array, "B S D"]:
-        head_dim = self.cfg.inferred_head_dim
+        cfg = self.cfg
+        head_dim = cfg.inferred_head_dim
         seq_len = x.shape[1]
+        mode = cfg.layer_mode(self.layer_index)
 
         q = rearrange(jnp.einsum("bsh,hd->bsd", x, self.w_q), "... (n d) -> ... n d", d=head_dim)
         k = rearrange(jnp.einsum("bsh,hd->bsd", x, self.w_k), "... (m d) -> ... m d", d=head_dim)
         v = rearrange(jnp.einsum("bsh,hd->bsd", x, self.w_v), "... (m d) -> ... m d", d=head_dim)
-        q, k = apply_rotary_embedding(q, k, seq_len=seq_len, head_dim=head_dim, rope=self.cfg.rope)
-        attn_out = routed_kv_attention(q, k, v, mask, block_size=self.cfg.kv_block_size, top_k=self.cfg.kv_top_k)
+        if cfg.uses_rope(self.layer_index):
+            q, k = apply_rotary_embedding(q, k, seq_len=seq_len, head_dim=head_dim, rope=cfg.rope)
+        if mode == LayerMode.SLIDING_WINDOW:
+            attn_out = attention(q, k, v, sliding_window_mask(mask, cfg.sliding_window))
+        elif mode == LayerMode.DENSE:
+            attn_out = attention(q, k, v, mask)
+        else:
+            attn_out = routed_kv_attention(q, k, v, mask, block_size=cfg.kv_block_size, top_k=cfg.kv_top_k)
         attn_out = rearrange(attn_out, "... n d -> ... (n d)")
         return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
+
+
+def sliding_window_mask(mask: AttentionMask | jax.Array, window: int) -> AttentionMask | jax.Array:
+    """Restrict `mask` to each query's last `window` keys, itself included."""
+    if isinstance(mask, AttentionMask):
+        return mask.with_sliding_window(window)
+    positions = jnp.arange(mask.shape[-1])
+    return jnp.logical_and(mask, (positions[:, None] - positions[None, :]) < window)
 
 
 def routed_block_selection(
@@ -259,11 +309,11 @@ class Block(eqx.Module):
     mlp: MLP
 
     @staticmethod
-    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray) -> "Block":
+    def init(cfg: GrugModelConfig, *, key: PRNGKeyArray, layer_index: int) -> "Block":
         attn_key, mlp_key = random.split(key, 2)
         return Block(
             rms_attn=RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps),
-            attn=CausalSelfAttention.init(cfg, key=attn_key),
+            attn=CausalSelfAttention.init(cfg, key=attn_key, layer_index=layer_index),
             rms_mlp=RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps),
             mlp=MLP.init(cfg, key=mlp_key),
         )
@@ -291,7 +341,7 @@ class Transformer(eqx.Module):
             _init_weight(embed_key, (cfg.vocab_size, cfg.hidden_dim), cfg.initializer_std), Pembed_vocab
         )
         output_proj = reshard(_init_weight(out_key, (cfg.hidden_dim, cfg.vocab_size), cfg.initializer_std), Plm_head)
-        blocks = tuple(Block.init(cfg, key=layer_key) for layer_key in block_keys)
+        blocks = tuple(Block.init(cfg, key=layer_key, layer_index=i) for i, layer_key in enumerate(block_keys))
         final_norm = RMSNorm.init(cfg.hidden_dim, cfg.layer_norm_eps)
         return Transformer(
             token_embed=token_embed,
@@ -389,9 +439,11 @@ __all__ = [
     "Block",
     "CausalSelfAttention",
     "GrugModelConfig",
+    "LayerMode",
     "RMSNorm",
     "Transformer",
     "debug_mesh_and_token_pspec",
     "routed_block_selection",
     "routed_kv_attention",
+    "sliding_window_mask",
 ]
