@@ -1,11 +1,13 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""grug-nsa trial run, authored as a lazy artifact.
+"""grug-nsa arm of the L/G sparse-attention comparison, authored as a lazy artifact.
 
-Same model, data, and optimizer as ``experiments/grug/base/launch.py``, with Native Sparse Attention: each query
-mixes attention over compressed blocks, over its top-scoring selected blocks, and over a sliding window (see
-``model.nsa_attention``).
+Same data and optimizer as ``experiments/grug/base/launch.py``. The model interleaves local and global layers
+(``layer_pattern="LGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding and
+attend over the whole prefix with Native Sparse Attention (see ``model.nsa_attention``). Attention is MQA (one KV
+head). The dense baseline and the routed-partition arms of the same comparison launch from
+``experiments/grug/routed_partitions/launch.py``.
 
 The run is a function that returns a typed :class:`Checkpoint` handle addressed by an
 explicit ``name@version``. The model, optimizer, data mixture, token budget, and evals
@@ -52,7 +54,9 @@ from experiments.llama import llama3_tokenizer
 # The TPU the training job is dispatched onto. A run-arg, not part of the config's
 # identity: re-running on a different TPU is the same checkpoint. The launcher step
 # runs inline (run_grug dispatches its own Fray job).
-_TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-8")
+# The G layers mask dense [Q, K] logits, about 8.6 GB in float32 per attention at 16 sequences of 4096 tokens per
+# chip, so the 512-sequence batch needs 32 chips. Every arm of the comparison uses the same slice.
+_TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-64")
 
 # Nemotron CC mixture weights: the corpus's TiB proportions, plus starcoder and
 # proof-pile at their published weights. Policy lives here, in the experiment.
@@ -67,26 +71,34 @@ _NEMOTRON_WEIGHTS = {
 }
 _STARCODER_WEIGHT = 0.25
 _PROOFPILE_WEIGHT = 0.055
+# The W&B group of every arm of the comparison, across the sparse-attention variants.
+_COMPARISON_GROUP = "grug-sparse-lg-4k"
 
 
-GRUG_130M_NSA_MODEL = GrugModelConfig(
+# The layout every arm of the comparison shares: about 146M parameters, 6 layers alternating local RoPE window
+# layers and global NoPE layers, MQA.
+# NSA G layers, sized to the mean read of the routed-partition arms (536 keys per query over the 4096 positions): a
+# query reads 126.6 compressed tokens (blocks of 32 at stride 16), 381.0 keys of 13 selected blocks of 32 (the
+# initial block and 2 local blocks included) and a 31.9-key window, 539.4 on average and 703 at the last position.
+# The NSA weights of the three G layers (independent branch K/V, compression maps, gates) add 466,944 parameters;
+# an MLP width of 1716 instead of 1792 takes them back out, so the total equals the dense MQA arm's.
+GRUG_LG_NSA_MODEL = GrugModelConfig(
     vocab_size=128_256,
     hidden_dim=512,
-    intermediate_dim=1792,
+    intermediate_dim=1716,
     num_layers=6,
     num_heads=8,
-    num_kv_heads=8,
+    num_kv_heads=1,
     max_seq_len=4096,
     head_dim=None,
-    # The paper's sizes. At 4096 tokens a query reads 255 compressed tokens (blocks of 32 at stride 16), 16 selected
-    # blocks of 64 (1024 keys, including the initial block and 2 local blocks) and a 512-key window: 1791 key reads
-    # of up to 4096.
+    layer_pattern="LGLGLG",
+    sliding_window=32,
     compress_block=32,
     compress_stride=16,
-    select_block=64,
-    select_top_n=16,
+    select_block=32,
+    select_top_n=13,
     select_local_blocks=2,
-    window=512,
+    window=32,
     shared_kv_branches=False,
 )
 
@@ -127,9 +139,9 @@ class GrugNsaLaunchConfig:
     eval_ema: bool = False
 
 
-def _resolve_run_id(default_run_id: str) -> str:
-    """Resolve run id and append `FERRY_DATE` when launching from ferry workflows."""
-    run_id = os.environ.get("GRUG_RUN_ID", default_run_id)
+def _resolve_run_id(arm: str) -> str:
+    """Resolve the arm's run id: `GRUG_RUN_ID` replaces the default prefix, and ferry workflows append `FERRY_DATE`."""
+    run_id = f"{os.environ.get('GRUG_RUN_ID', 'grug-sparse-lg')}-{arm}"
     ferry_date = os.environ.get("FERRY_DATE")
     if ferry_date:
         run_id = f"{run_id}-{ferry_date}"
@@ -198,7 +210,7 @@ def build_grug_run_config(launch: GrugNsaLaunchConfig) -> GrugRunConfig:
     )
 
 
-def run_grug_nsa_trial(config: GrugNsaLaunchConfig) -> None:
+def run_grug_nsa_arm(config: GrugNsaLaunchConfig) -> None:
     """Build the full grug run config and dispatch the training job to Fray.
 
     Runs inline on the launcher; ``run_grug`` submits the job and blocks until it
@@ -207,14 +219,16 @@ def run_grug_nsa_trial(config: GrugNsaLaunchConfig) -> None:
     run_grug(build_grug_run_config(config))
 
 
-def grug_nsa_trial(*, version: str | None = None) -> ArtifactStep[LevanterCheckpoint]:
-    """The NSA grug trial on the Nemotron mix as a lazy checkpoint.
+def grug_sparse_lg_nsa(*, version: str | None = None) -> ArtifactStep[LevanterCheckpoint]:
+    """The NSA arm of the L/G sparse-attention comparison on the Nemotron mix as a lazy checkpoint.
 
+    Every arm, in this variant and the others, trains on the same data for the same steps with the same optimizer.
     Every component is a :class:`Dataset` handle, so the whole graph lowers via
     :func:`~marin.execution.lazy.lower`. The paloma/uncheatable suites are validation
     (weight 0).
     """
-    name = "grug/nsa-trial"
+    arm = "nsa"
+    name = f"grug/sparse-lg-{arm}"
     version = resolve_version(name, version)
     nem = nemotron_datasets(tokenizer=llama3_tokenizer)
     train = {nem[split]: weight for split, weight in _NEMOTRON_WEIGHTS.items()}
@@ -225,11 +239,11 @@ def grug_nsa_trial(*, version: str | None = None) -> ArtifactStep[LevanterCheckp
         *uncheatable_datasets(tokenizer=llama3_tokenizer).values(),
     ]
 
-    run_id = _resolve_run_id("grug-nsa-trial")
+    run_id = _resolve_run_id(arm)
 
     def build_config(ctx: StepContext) -> GrugNsaLaunchConfig:
         return GrugNsaLaunchConfig(
-            model=GRUG_130M_NSA_MODEL,
+            model=GRUG_LG_NSA_MODEL,
             data=mixture(ctx, train, validation=validation),
             output_path=ctx.output_path,
             run_id=run_id,
@@ -240,8 +254,8 @@ def grug_nsa_trial(*, version: str | None = None) -> ArtifactStep[LevanterCheckp
             mp="params=float32,compute=bfloat16,output=bfloat16",
             tracker=WandbConfig(
                 project="marin",
-                tags=["grug", "nsa"],
-                group="grug-nsa-trial",
+                tags=["grug", "sparse-lg", arm],
+                group=_COMPARISON_GROUP,
                 name=None,  # filled from run_id in _resolve_tracker
                 replicate_path=ctx.output_path,
             ),
@@ -267,7 +281,7 @@ def grug_nsa_trial(*, version: str | None = None) -> ArtifactStep[LevanterCheckp
         name=user_namespaced_name(name, version),
         version=version,
         artifact_type=LevanterCheckpoint,
-        run=run_grug_nsa_trial,
+        run=run_grug_nsa_arm,
         build_config=build_config,
         deps=(*train, *validation),
         runtime_args={"train_resources": _TRAIN_RESOURCES},
@@ -275,4 +289,4 @@ def grug_nsa_trial(*, version: str | None = None) -> ArtifactStep[LevanterCheckp
 
 
 if __name__ == "__main__":
-    experiment_main(grug_nsa_trial)()
+    experiment_main(grug_sparse_lg_nsa)()
