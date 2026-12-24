@@ -1,10 +1,13 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""grug-routed-kv trial run, authored as a lazy artifact.
+"""grug-routed-kv arm of the L/G sparse-attention comparison, authored as a lazy artifact.
 
-Same model, data, and optimizer as ``experiments/grug/base/launch.py``, with routed KV attention: each query
-attends to its own KV block plus its top-scoring earlier blocks (see ``model.routed_kv_attention``).
+Same data and optimizer as ``experiments/grug/base/launch.py``. The model interleaves local and global layers
+(``layer_pattern="LGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding and
+attend over the whole prefix with routed KV attention (MoBA-style block routing, see ``model.routed_kv_attention``).
+Attention is MQA (one KV head). The dense baseline and the routed-partition arms of the same comparison launch from
+``experiments/grug/routed_partitions/launch.py``.
 
 The run is a function that returns a typed :class:`Checkpoint` handle addressed by an
 explicit ``name@version``. The model, optimizer, data mixture, token budget, and evals
@@ -51,7 +54,9 @@ from experiments.llama import llama3_tokenizer
 # The TPU the training job is dispatched onto. A run-arg, not part of the config's
 # identity: re-running on a different TPU is the same checkpoint. The launcher step
 # runs inline (run_grug dispatches its own Fray job).
-_TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-8")
+# The G layers mask dense [Q, K] logits, about 8.6 GB in float32 per attention at 16 sequences of 4096 tokens per
+# chip, so the 512-sequence batch needs 32 chips. Every arm of the comparison uses the same slice.
+_TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-64")
 
 # Nemotron CC mixture weights: the corpus's TiB proportions, plus starcoder and
 # proof-pile at their published weights. Policy lives here, in the experiment.
@@ -66,20 +71,28 @@ _NEMOTRON_WEIGHTS = {
 }
 _STARCODER_WEIGHT = 0.25
 _PROOFPILE_WEIGHT = 0.055
+# The W&B group of every arm of the comparison, across the sparse-attention variants.
+_COMPARISON_GROUP = "grug-sparse-lg-4k"
 
 
-GRUG_130M_ROUTED_KV_MODEL = GrugModelConfig(
+# The layout every arm of the comparison shares: about 146M parameters, 6 layers alternating local RoPE window
+# layers and global NoPE layers, MQA.
+# Routed G layers. A query reads its own 128-key block up to itself plus its 4 best earlier blocks: 536.5 keys on
+# average over the 4096 positions and 640 at the last, the mean of the routed-partition arms (536). Every block's
+# mean key is scored as well.
+GRUG_LG_ROUTED_KV_MODEL = GrugModelConfig(
     vocab_size=128_256,
     hidden_dim=512,
     intermediate_dim=1792,
     num_layers=6,
     num_heads=8,
-    num_kv_heads=8,
+    num_kv_heads=1,
     max_seq_len=4096,
     head_dim=None,
-    # 4 blocks of 128 keys: each query reads 512 of up to 4096 keys.
+    layer_pattern="LGLGLG",
+    sliding_window=32,
     kv_block_size=128,
-    kv_top_k=4,
+    kv_top_k=5,
 )
 
 
@@ -119,9 +132,9 @@ class GrugRoutedKvLaunchConfig:
     eval_ema: bool = False
 
 
-def _resolve_run_id(default_run_id: str) -> str:
-    """Resolve run id and append `FERRY_DATE` when launching from ferry workflows."""
-    run_id = os.environ.get("GRUG_RUN_ID", default_run_id)
+def _resolve_run_id(arm: str) -> str:
+    """Resolve the arm's run id: `GRUG_RUN_ID` replaces the default prefix, and ferry workflows append `FERRY_DATE`."""
+    run_id = f"{os.environ.get('GRUG_RUN_ID', 'grug-sparse-lg')}-{arm}"
     ferry_date = os.environ.get("FERRY_DATE")
     if ferry_date:
         run_id = f"{run_id}-{ferry_date}"
@@ -190,7 +203,7 @@ def build_grug_run_config(launch: GrugRoutedKvLaunchConfig) -> GrugRunConfig:
     )
 
 
-def run_grug_routed_kv_trial(config: GrugRoutedKvLaunchConfig) -> None:
+def run_grug_routed_kv_arm(config: GrugRoutedKvLaunchConfig) -> None:
     """Build the full grug run config and dispatch the training job to Fray.
 
     Runs inline on the launcher; ``run_grug`` submits the job and blocks until it
@@ -199,14 +212,16 @@ def run_grug_routed_kv_trial(config: GrugRoutedKvLaunchConfig) -> None:
     run_grug(build_grug_run_config(config))
 
 
-def grug_routed_kv_trial(*, version: str | None = None) -> ArtifactStep[LevanterCheckpoint]:
-    """The routed-KV grug trial on the Nemotron mix as a lazy checkpoint.
+def grug_sparse_lg_routed_kv(*, version: str | None = None) -> ArtifactStep[LevanterCheckpoint]:
+    """The routed-KV arm of the L/G sparse-attention comparison on the Nemotron mix as a lazy checkpoint.
 
+    Every arm, in this variant and the others, trains on the same data for the same steps with the same optimizer.
     Every component is a :class:`Dataset` handle, so the whole graph lowers via
     :func:`~marin.execution.lazy.lower`. The paloma/uncheatable suites are validation
     (weight 0).
     """
-    name = "grug/routed-kv-trial"
+    arm = "routed-kv"
+    name = f"grug/sparse-lg-{arm}"
     version = resolve_version(name, version)
     nem = nemotron_datasets(tokenizer=llama3_tokenizer)
     train = {nem[split]: weight for split, weight in _NEMOTRON_WEIGHTS.items()}
@@ -217,11 +232,11 @@ def grug_routed_kv_trial(*, version: str | None = None) -> ArtifactStep[Levanter
         *uncheatable_datasets(tokenizer=llama3_tokenizer).values(),
     ]
 
-    run_id = _resolve_run_id("grug-routed-kv-trial")
+    run_id = _resolve_run_id(arm)
 
     def build_config(ctx: StepContext) -> GrugRoutedKvLaunchConfig:
         return GrugRoutedKvLaunchConfig(
-            model=GRUG_130M_ROUTED_KV_MODEL,
+            model=GRUG_LG_ROUTED_KV_MODEL,
             data=mixture(ctx, train, validation=validation),
             output_path=ctx.output_path,
             run_id=run_id,
@@ -232,8 +247,8 @@ def grug_routed_kv_trial(*, version: str | None = None) -> ArtifactStep[Levanter
             mp="params=float32,compute=bfloat16,output=bfloat16",
             tracker=WandbConfig(
                 project="marin",
-                tags=["grug", "routed-kv"],
-                group="grug-routed-kv-trial",
+                tags=["grug", "sparse-lg", arm],
+                group=_COMPARISON_GROUP,
                 name=None,  # filled from run_id in _resolve_tracker
                 replicate_path=ctx.output_path,
             ),
@@ -259,7 +274,7 @@ def grug_routed_kv_trial(*, version: str | None = None) -> ArtifactStep[Levanter
         name=user_namespaced_name(name, version),
         version=version,
         artifact_type=LevanterCheckpoint,
-        run=run_grug_routed_kv_trial,
+        run=run_grug_routed_kv_arm,
         build_config=build_config,
         deps=(*train, *validation),
         runtime_args={"train_resources": _TRAIN_RESOURCES},
@@ -267,4 +282,4 @@ def grug_routed_kv_trial(*, version: str | None = None) -> ArtifactStep[Levanter
 
 
 if __name__ == "__main__":
-    experiment_main(grug_routed_kv_trial)()
+    experiment_main(grug_sparse_lg_routed_kv)()
