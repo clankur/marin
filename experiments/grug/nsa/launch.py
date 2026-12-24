@@ -4,9 +4,10 @@
 """grug-nsa arm of the L/G sparse-attention comparison, authored as a lazy artifact.
 
 Same data and optimizer as ``experiments/grug/base/launch.py``. The model interleaves local and global layers
-(``layer_pattern="LGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding and
-attend over the whole prefix with Native Sparse Attention (see ``model.nsa_attention``). Attention is MQA (one KV
-head). The dense baseline and the routed-partition arms of the same comparison launch from
+(``layer_pattern="LGLGLGLGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding
+and attend over the whole prefix with Native Sparse Attention (see ``model.nsa_attention``). Attention is MQA (one KV
+head). G layers run dense causal attention for the first 500 steps (``dense_warmup_steps``), as every sparse arm of
+the comparison does. The dense baseline and the routed-partition arms of the same comparison launch from
 ``experiments/grug/routed_partitions/launch.py``.
 
 The run is a function that returns a typed :class:`Checkpoint` handle addressed by an
@@ -54,8 +55,9 @@ from experiments.llama import llama3_tokenizer
 # The TPU the training job is dispatched onto. A run-arg, not part of the config's
 # identity: re-running on a different TPU is the same checkpoint. The launcher step
 # runs inline (run_grug dispatches its own Fray job).
-# The G layers mask dense [Q, K] logits, about 8.6 GB in float32 per attention at 16 sequences of 4096 tokens per
-# chip, so the 512-sequence batch needs 32 chips. Every arm of the comparison uses the same slice.
+# Every arm of the comparison uses the same slice and batch. NSA G layers mask [Q, K] logits for two branches; built
+# 1024 queries at a time under remat (`attention_query_chunk`), the train step compiles for v5p-64 (32 chips, 16
+# sequences of 4096 tokens per chip) to an estimated 10.4 GB peak per chip, of 95 GB.
 _TRAIN_RESOURCES = ResourceConfig.with_tpu("v5p-64")
 
 # Nemotron CC mixture weights: the corpus's TiB proportions, plus starcoder and
@@ -75,23 +77,24 @@ _PROOFPILE_WEIGHT = 0.055
 _COMPARISON_GROUP = "grug-sparse-lg-4k"
 
 
-# The layout every arm of the comparison shares: about 146M parameters, 6 layers alternating local RoPE window
-# layers and global NoPE layers, MQA.
+# The layout every arm of the comparison shares: about 379M parameters (116M outside the embeddings), 12 layers
+# alternating local RoPE window layers and global NoPE layers, 8 query heads of 128 dims, MQA.
 # NSA G layers, sized to the mean read of the routed-partition arms (536 keys per query over the 4096 positions): a
 # query reads 126.6 compressed tokens (blocks of 32 at stride 16), 381.0 keys of 13 selected blocks of 32 (the
 # initial block and 2 local blocks included) and a 31.9-key window, 539.4 on average and 703 at the last position.
-# The NSA weights of the three G layers (independent branch K/V, compression maps, gates) add 466,944 parameters;
-# an MLP width of 1716 instead of 1792 takes them back out, so the total equals the dense MQA arm's.
+# The NSA weights of the six G layers (independent branch K/V, compression maps, gates) add 3,538,944 parameters;
+# an MLP width of 3440 instead of 3584 takes them back out, so the total equals the dense MQA arm's. G layers run
+# dense causal attention for the first 500 of the 2000 steps.
 GRUG_LG_NSA_MODEL = GrugModelConfig(
     vocab_size=128_256,
-    hidden_dim=512,
-    intermediate_dim=1716,
-    num_layers=6,
+    hidden_dim=1024,
+    intermediate_dim=3440,
+    num_layers=12,
     num_heads=8,
     num_kv_heads=1,
     max_seq_len=4096,
     head_dim=None,
-    layer_pattern="LGLGLG",
+    layer_pattern="LGLGLGLGLGLG",
     sliding_window=32,
     compress_block=32,
     compress_stride=16,
@@ -100,6 +103,8 @@ GRUG_LG_NSA_MODEL = GrugModelConfig(
     select_local_blocks=2,
     window=32,
     shared_kv_branches=False,
+    dense_warmup_steps=500,
+    attention_query_chunk=1024,
 )
 
 
