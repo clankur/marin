@@ -1,13 +1,14 @@
 # Copyright The Marin Authors
 # SPDX-License-Identifier: Apache-2.0
 
-"""grug-routed-kv arm of the L/G sparse-attention comparison, authored as a lazy artifact.
+"""grug-routed-kv arms of the L/G sparse-attention comparison, authored as lazy artifacts.
 
 Same data and optimizer as ``experiments/grug/base/launch.py``. The model interleaves local and global layers
 (``layer_pattern="LGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding and
-attend over the whole prefix with routed KV attention (MoBA-style block routing, see ``model.routed_kv_attention``).
-Attention is MQA (one KV head). The dense baseline and the routed-partition arms of the same comparison launch from
-``experiments/grug/routed_partitions/launch.py``.
+attend over the whole prefix with routed KV attention (see ``model.routed_kv_attention``). Attention is MQA (one KV
+head). ``--arm`` picks the G-layer block selection: ``routed-kv`` shares one selection across the query heads of the
+KV head, ``moba`` selects per query head as MoBA does. The dense baseline and the routed-partition arms of the same
+comparison launch from ``experiments/grug/routed_partitions/launch.py``.
 
 The run is a function that returns a typed :class:`Checkpoint` handle addressed by an
 explicit ``name@version``. The model, optimizer, data mixture, token budget, and evals
@@ -25,6 +26,7 @@ import os
 from dataclasses import dataclass
 from datetime import timedelta
 
+import click
 import jmp
 from fray.cluster import ResourceConfig
 from levanter.callbacks.profiler import ProfilerConfig
@@ -36,7 +38,7 @@ from levanter.tracker.wandb import WandbConfig
 from levanter.trainer import TrainerConfig
 from marin.execution.build_context import resolve_version
 from marin.execution.lazy import ArtifactStep, StepContext
-from marin.experiment.cli import experiment_main
+from marin.experiment.cli import build_options
 from marin.experiment.data import mixture
 from marin.experiment.namespacing import user_namespaced_name
 from marin.training.levanter import resolve_checkpointer_output_path
@@ -47,7 +49,7 @@ from experiments.datasets.paloma import paloma_datasets
 from experiments.datasets.proofpile import proofpile_dataset
 from experiments.datasets.starcoder import starcoder_dataset
 from experiments.datasets.uncheatable import uncheatable_datasets
-from experiments.grug.routed_kv.model import GrugModelConfig
+from experiments.grug.routed_kv.model import BlockSelection, GrugModelConfig
 from experiments.grug.routed_kv.train import GrugEvalConfig, GrugRunConfig, GrugTrainerConfig, run_grug
 from experiments.llama import llama3_tokenizer
 
@@ -94,6 +96,15 @@ GRUG_LG_ROUTED_KV_MODEL = GrugModelConfig(
     kv_block_size=128,
     kv_top_k=5,
 )
+
+
+# MoBA (Lu et al., 2025) on the G layers: the routed-KV arm with each query head selecting its own blocks, so each
+# query head reads the same 536.5 keys on average. The 8 query heads share the one KV head but not their selection, so
+# the keys a position reads from that head are the union of 8 selections of 4 earlier blocks, up to the whole prefix.
+GRUG_LG_MOBA_MODEL = dataclasses.replace(GRUG_LG_ROUTED_KV_MODEL, kv_block_selection=BlockSelection.QUERY_HEAD)
+
+# The arms this file launches, by the name that `--arm` takes.
+_ARMS = {"routed-kv": GRUG_LG_ROUTED_KV_MODEL, "moba": GRUG_LG_MOBA_MODEL}
 
 
 @dataclass(frozen=True)
@@ -212,15 +223,16 @@ def run_grug_routed_kv_arm(config: GrugRoutedKvLaunchConfig) -> None:
     run_grug(build_grug_run_config(config))
 
 
-def grug_sparse_lg_routed_kv(*, version: str | None = None) -> ArtifactStep[LevanterCheckpoint]:
-    """The routed-KV arm of the L/G sparse-attention comparison on the Nemotron mix as a lazy checkpoint.
+def grug_sparse_lg_arm(
+    arm: str, model: GrugModelConfig, *, version: str | None = None
+) -> ArtifactStep[LevanterCheckpoint]:
+    """One arm of the L/G sparse-attention comparison on the Nemotron mix as a lazy checkpoint.
 
     Every arm, in this variant and the others, trains on the same data for the same steps with the same optimizer.
     Every component is a :class:`Dataset` handle, so the whole graph lowers via
     :func:`~marin.execution.lazy.lower`. The paloma/uncheatable suites are validation
     (weight 0).
     """
-    arm = "routed-kv"
     name = f"grug/sparse-lg-{arm}"
     version = resolve_version(name, version)
     nem = nemotron_datasets(tokenizer=llama3_tokenizer)
@@ -236,7 +248,7 @@ def grug_sparse_lg_routed_kv(*, version: str | None = None) -> ArtifactStep[Leva
 
     def build_config(ctx: StepContext) -> GrugRoutedKvLaunchConfig:
         return GrugRoutedKvLaunchConfig(
-            model=GRUG_LG_ROUTED_KV_MODEL,
+            model=model,
             data=mixture(ctx, train, validation=validation),
             output_path=ctx.output_path,
             run_id=run_id,
@@ -281,5 +293,12 @@ def grug_sparse_lg_routed_kv(*, version: str | None = None) -> ArtifactStep[Leva
     )
 
 
+@click.command()
+@click.option("--arm", type=click.Choice(list(_ARMS)), required=True, help="The arm to build.")
+@build_options
+def main(arm: str) -> ArtifactStep[LevanterCheckpoint]:
+    return grug_sparse_lg_arm(arm, _ARMS[arm])
+
+
 if __name__ == "__main__":
-    experiment_main(grug_sparse_lg_routed_kv)()
+    main()

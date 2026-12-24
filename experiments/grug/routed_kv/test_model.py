@@ -121,19 +121,9 @@ def test_routing_reads_no_future_and_no_unselected_keys():
     )
 
 
-def test_routed_model_trains():
-    config = GrugModelConfig(
-        vocab_size=64,
-        hidden_dim=32,
-        intermediate_dim=64,
-        num_layers=2,
-        num_heads=4,
-        num_kv_heads=2,
-        max_seq_len=32,
-        kv_block_size=4,
-        kv_top_k=2,
-    )
-    # A repeating pattern that reaches back further than the routed window of 8 keys.
+def _assert_trains(config: GrugModelConfig, *, routed_layer: int, steps: int) -> None:
+    """Train on a repeating pattern; the routed layer's q and k get gradients and the loss at least halves."""
+    # The pattern repeats every 12 tokens, further back than the 8 keys a routed query reads.
     tokens = jnp.tile(jnp.arange(1, 13, dtype=jnp.int32), 6)[: 2 * config.max_seq_len].reshape(2, -1)
     weights = jnp.ones_like(tokens, dtype=jnp.float32)
     optimizer = optax.adam(1e-2)
@@ -149,15 +139,30 @@ def test_routed_model_trains():
             return eqx.apply_updates(model, updates), opt_state, loss, grads
 
         losses = []
-        for i in range(30):
+        for i in range(steps):
             model, opt_state, loss, grads = step(model, opt_state)
             if i == 0:
-                assert float(jnp.abs(grads.blocks[0].attn.w_q).max()) > 0
-                assert float(jnp.abs(grads.blocks[0].attn.w_k).max()) > 0
+                assert float(jnp.abs(grads.blocks[routed_layer].attn.w_q).max()) > 0
+                assert float(jnp.abs(grads.blocks[routed_layer].attn.w_k).max()) > 0
             losses.append(float(loss))
 
     assert np.all(np.isfinite(losses))
     assert losses[-1] < 0.5 * losses[0], losses
+
+
+def test_routed_model_trains():
+    config = GrugModelConfig(
+        vocab_size=64,
+        hidden_dim=32,
+        intermediate_dim=64,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        max_seq_len=32,
+        kv_block_size=4,
+        kv_top_k=2,
+    )
+    _assert_trains(config, routed_layer=0, steps=30)
 
 
 # Two layers: a local RoPE window layer, then a global NoPE routed layer.
@@ -194,10 +199,12 @@ def test_dense_global_layer_is_causal_attention_without_rope():
     np.testing.assert_allclose(out, expected.reshape(2, 16, -1) @ np.asarray(attn.w_o), rtol=1e-5, atol=1e-6)
 
 
-def test_layered_model_does_not_read_future_tokens():
+@pytest.mark.parametrize("selection", list(BlockSelection))
+def test_layered_model_does_not_read_future_tokens(selection: BlockSelection):
     tokens = jax.random.randint(jax.random.key(1), (2, 32), 0, _LAYERED_CONFIG.vocab_size)
+    config = dataclasses.replace(_LAYERED_CONFIG, kv_block_selection=selection)
     with jax.set_mesh(compact_grug_mesh()):
-        model = Transformer.init(_LAYERED_CONFIG, key=jax.random.key(0))
+        model = Transformer.init(config, key=jax.random.key(0))
         logits = eqx.filter_jit(lambda m, t: m.logits(t))
         base = logits(model, tokens)
         for position in (0, 5, 17, 30):
@@ -326,3 +333,23 @@ def test_moba_edges():
     # A top-k covering every block is dense causal attention.
     for top_k in (num_blocks, num_blocks + 3):
         np.testing.assert_allclose(_moba(q, k, v, block_size, top_k), dense, atol=1e-6)
+
+
+def test_layered_moba_model_runs_moba_on_global_layers_and_trains():
+    config = dataclasses.replace(_LAYERED_CONFIG, kv_block_selection=BlockSelection.QUERY_HEAD)
+    with jax.set_mesh(compact_grug_mesh()):
+        model = Transformer.init(config, key=jax.random.key(0))
+
+    # The G layer is MoBA on the un-rotated q and k.
+    attn = model.blocks[1].attn
+    x = jax.random.normal(jax.random.key(2), (2, 16, config.hidden_dim))
+
+    def heads(w):
+        return (x @ np.asarray(w)).reshape(2, 16, -1, config.inferred_head_dim)
+
+    expected = _moba(heads(attn.w_q), heads(attn.w_k), heads(attn.w_v), config.kv_block_size, config.kv_top_k)
+    with jax.set_mesh(compact_grug_mesh()):
+        out = attn(x, AttentionMask.causal())
+    np.testing.assert_allclose(out, expected.reshape(2, 16, -1) @ np.asarray(attn.w_o), rtol=1e-5, atol=1e-6)
+
+    _assert_trains(config, routed_layer=1, steps=20)

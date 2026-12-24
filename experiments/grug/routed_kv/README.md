@@ -5,16 +5,19 @@ router sends a token to a few experts. The goal is attention whose KV read per q
 whole context.
 
 The design follows MoBA, Mixture of Block Attention ([Lu et al., 2025](https://arxiv.org/abs/2502.13189)):
-parameter-free top-k gating over KV blocks by mean key, with the query's own block always attended. It differs from
-MoBA in two ways. The query heads of a GQA group share one block selection instead of selecting per head. And the
-routed attention is masked dense math rather than a block-sparse FlashAttention kernel.
+parameter-free top-k gating over KV blocks by mean key, with the query's own block always attended. With
+`kv_block_selection=BlockSelection.QUERY_HEAD` it is MoBA: every query head selects its own blocks. The default,
+`BlockSelection.KV_GROUP`, has the query heads of a GQA group share one selection, so the group reads one set of KV
+blocks. Either way the routed attention is masked dense math rather than a block-sparse FlashAttention kernel.
 
 ## Mechanism
 
 The key sequence is cut into blocks of `kv_block_size` tokens. For a query, a block's router score is `q · mean(k)`
 over the block's keys, which is the block's mean attention logit. The query attends to its own block plus the
-`kv_top_k - 1` highest-scoring earlier blocks, and the softmax runs over those keys only. The query heads of a GQA
-group sum their scores and share one selection, so a group reads one set of KV blocks.
+`kv_top_k - 1` highest-scoring earlier blocks, and the softmax runs over those keys only. With
+`BlockSelection.KV_GROUP` the query heads of a GQA group sum their scores and share one selection, so a group reads one
+set of KV blocks. With `BlockSelection.QUERY_HEAD` each query head scores and selects on its own against its group's
+KV head, as MoBA's reference does by repeating KV heads to the query heads.
 
 - The router has no parameters and no auxiliary loss. The top-k choice carries no gradient, but q and k learn from
   the language-modeling loss through the attention over the selected blocks, and the router scores with that same q
@@ -24,7 +27,10 @@ group sum their scores and share one selection, so a group reads one set of KV b
 - A query's own block is always selected. Its mean key includes keys after the query, and keeping it out of the
   ranking keeps that future information out of the choice of the other blocks.
 - Blocks with no key the base mask allows (future blocks, other packed documents) are never selected.
+- Blocks are cut from the start of the packed sequence. MoBA's reference cuts them from the start of each document, so
+  with packed documents a block can straddle a boundary and its mean key mixes both documents.
 - With `kv_top_k * kv_block_size` at least the sequence length, the result equals dense causal attention.
+- Selection is by top-k index, so ties still select exactly `kv_top_k` blocks, as in MoBA's reference.
 
 ## Layer layout
 
@@ -35,7 +41,9 @@ routed layer.
 
 The launch routes the G layers of `LGLGLG` with blocks of 128 and `kv_top_k=5`. At 4096 tokens a query at position
 `i` reads its own block up to itself plus `min(4, i // 128)` earlier blocks: 536.5 keys on average and 640 at the end
-of the sequence. Each query also scores the mean key of every earlier block.
+of the sequence. Each query also scores the mean key of every earlier block. The MoBA arm uses the same blocks and
+`kv_top_k`, so each query head reads as many keys; with one KV head, the keys a position reads from it are the union
+of the 8 query heads' selections, up to the whole prefix.
 
 ## Cost
 
@@ -46,10 +54,11 @@ launch block size of 128 matches Splash's block size so that such a kernel can t
 
 ## Launch
 
-`launch.py` builds the routed-KV arm (`routed-kv`) of the L/G sparse-attention comparison. The dense baseline and the
-routed-partition arms launch from `experiments/grug/routed_partitions/launch.py`, the NSA arm from
-`experiments/grug/nsa/launch.py`.
+`launch.py` builds one arm of the L/G sparse-attention comparison, picked by `--arm`: `routed-kv` (shared selection)
+or `moba` (per-head selection). The dense baseline and the routed-partition arms launch from
+`experiments/grug/routed_partitions/launch.py`, the NSA arm from `experiments/grug/nsa/launch.py`.
 
 ```bash
-uv run python experiments/grug/routed_kv/launch.py --version dev --run
+uv run python experiments/grug/routed_kv/launch.py --arm routed-kv --version dev --run
+uv run python experiments/grug/routed_kv/launch.py --arm moba --version dev --run
 ```
