@@ -273,8 +273,11 @@ def routed_block_selection(
     scores = jnp.where(own_block, jnp.inf, scores)
     scores = jnp.where(block_allowed, scores, -jnp.inf)
 
-    kth_score = jax.lax.top_k(scores, min(top_k, num_blocks))[0][..., -1:]
-    return jnp.logical_and(scores >= kth_score, block_allowed)
+    # Select by index, so ties still give exactly top_k blocks (a threshold at the k-th score selects every tied
+    # block). A query with fewer than top_k allowed blocks also draws disallowed ones here; `block_allowed` drops them.
+    top_blocks = jax.lax.top_k(scores, min(top_k, num_blocks))[1]
+    selected = (top_blocks[..., None] == jnp.arange(num_blocks)).any(axis=-2)
+    return jnp.logical_and(selected, block_allowed)
 
 
 def _routed_kv_attention_math(

@@ -79,6 +79,18 @@ def test_selection_ranks_past_blocks_by_mean_logit():
     np.testing.assert_array_equal(selected[0, 0, 5], [False, True, True, False])
 
 
+def test_tied_block_scores_still_select_exactly_top_k_blocks():
+    # Identical keys give every past block the same score; a threshold at the k-th score would select all of them.
+    block_size, top_k = 2, 3
+    k = jnp.ones((BATCH, SEQ_LEN, NUM_KV_HEADS, HEAD_DIM))
+    q, _, _ = _qkv()
+    selected = routed_block_selection(q, k, _causal_allowed(), block_size=block_size, top_k=top_k)
+    own_block = jnp.arange(SEQ_LEN) // block_size
+    expected_count = jnp.broadcast_to(jnp.minimum(own_block + 1, top_k), selected.shape[:-1])
+    np.testing.assert_array_equal(selected.sum(-1), expected_count)
+    np.testing.assert_array_equal(selected[..., jnp.arange(SEQ_LEN), own_block], True)
+
+
 def test_routing_reads_no_future_and_no_unselected_keys():
     q, k, v = _qkv()
     block_size, top_k = 2, 2
