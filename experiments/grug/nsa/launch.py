@@ -6,8 +6,10 @@
 Same data and optimizer as ``experiments/grug/base/launch.py``. The model interleaves local and global layers
 (``layer_pattern="LGLGLGLGLGLG"``): L layers use RoPE and a 32-key sliding window, G layers use no positional encoding
 and attend over the whole prefix with Native Sparse Attention (see ``model.nsa_attention``). Attention is MQA (one KV
-head). G layers run dense causal attention for the first 500 steps (``dense_warmup_steps``), as every sparse arm of
-the comparison does. The dense baseline and the routed-partition arms of the same comparison launch from
+head). For the first 500 steps (``dense_warmup_steps``) G layers read every earlier key, as every sparse arm of the
+comparison does; here all three NSA branches run, with the selection branch reading every key
+(``dense_warmup_mode="dense_selection"``), so the gates, compression and window branches train from step 0. The
+dense baseline and the routed-partition arms of the same comparison launch from
 ``experiments/grug/routed_partitions/launch.py``.
 
 The run is a function that returns a typed :class:`Checkpoint` handle addressed by an
@@ -104,6 +106,10 @@ GRUG_LG_NSA_MODEL = GrugModelConfig(
     window=32,
     shared_kv_branches=False,
     dense_warmup_steps=500,
+    # The plain dense warmup leaves the gates, the compression branch and the window branch untrained for 500 steps,
+    # so the G-layer output jumps by about half at the switch (the other arms move by about 1%). This mode trains all
+    # three branches in the warmup, with selection reading every key; only the block choice switches on at step 500.
+    dense_warmup_mode="dense_selection",
     attention_query_chunk=1024,
 )
 

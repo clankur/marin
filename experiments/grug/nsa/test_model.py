@@ -405,6 +405,66 @@ def test_train_step_is_the_dense_arm_during_the_warmup():
     np.testing.assert_allclose(float(metrics["train/loss"]), nsa_loss, rtol=1e-6)
 
 
+def test_dense_selection_warmup_runs_nsa_with_every_block_selected():
+    # SEQ_LEN 32 in blocks of 8 is 4 blocks, so select_top_n=4 selects every allowed block: that NSA layer is what
+    # the dense_selection warmup must give. After the warmup the layer is the configured NSA layer again.
+    config = dataclasses.replace(
+        _tiny_config(),
+        num_kv_heads=1,
+        layer_pattern="LG",
+        sliding_window=4,
+        attention_query_chunk=8,
+        dense_warmup_mode="dense_selection",
+    )
+    every_block = dataclasses.replace(config, select_top_n=SEQ_LEN // config.select_block)
+    x = jax.random.normal(jax.random.key(2), (BATCH, SEQ_LEN, config.hidden_dim))
+    mask = AttentionMask.causal()
+    with jax.set_mesh(compact_grug_mesh()):
+        nsa = Transformer.init(config, key=jax.random.key(0)).blocks[1].attn
+        full = Transformer.init(every_block, key=jax.random.key(0)).blocks[1].attn
+        run = eqx.filter_jit(lambda attn, x, flag: attn(x, mask, flag))
+        warmup = run(nsa, x, jnp.asarray(True))
+        after = run(nsa, x, jnp.asarray(False))
+        full_out = run(full, x, False)
+        nsa_out = run(nsa, x, False)
+    np.testing.assert_allclose(warmup, full_out, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(after, nsa_out)
+    assert not np.allclose(nsa_out, full_out)
+
+
+def test_dense_selection_warmup_trains_the_gates_and_compression():
+    batch = GrugLmExample(
+        tokens=jnp.tile(jnp.arange(1, 13, dtype=jnp.int32), 6)[: 2 * SEQ_LEN].reshape(2, SEQ_LEN),
+        loss_weight=jnp.ones((2, SEQ_LEN), dtype=jnp.float32),
+        attn_mask=AttentionMask.causal(),
+    )
+    config = dataclasses.replace(
+        _tiny_config(),
+        num_kv_heads=1,
+        layer_pattern="LG",
+        sliding_window=4,
+        dense_warmup_steps=2,
+        dense_warmup_mode="dense_selection",
+        attention_query_chunk=8,
+    )
+    optimizer = optax.adam(1e-2)
+    mp = jmp.get_policy("f32")
+    train_step = _make_train_step(optimizer, mp, z_loss_weight=0.0, ema_beta=None)
+    with jax.set_mesh(compact_grug_mesh()):
+        state = initial_state(config, optimizer=optimizer, mp=mp, key=jax.random.PRNGKey(0), ema_beta=None)
+        before = state.params.blocks[1].attn
+        initial = [np.asarray(w) for w in (before.w_gate, before.w_k_cmp, before.w_k_win, before.cmp_pool_k)]
+        state, _, _ = train_step(state, batch)
+        after = state.params.blocks[1].attn
+        for w0, w1 in zip(initial, (after.w_gate, after.w_k_cmp, after.w_k_win, after.cmp_pool_k), strict=True):
+            assert not np.array_equal(w0, np.asarray(w1))
+
+
+def test_dense_warmup_mode_is_validated():
+    with pytest.raises(ValueError, match="dense_warmup_mode"):
+        _tiny_config(dense_warmup_mode="sparse")
+
+
 @pytest.mark.parametrize("query_chunk", [None, 8])
 def test_layered_model_does_not_read_future_tokens(query_chunk: int | None):
     config = dataclasses.replace(

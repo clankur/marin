@@ -78,6 +78,10 @@ class GrugModelConfig:
     # of compression and window, the compression maps and the gates then get no gradient. Only the training step
     # applies it; evaluation always runs NSA.
     dense_warmup_steps: int = 0
+    # What the warmup runs. "dense": the dense G layer's `attention` on q and the selection K/V (the gates,
+    # compression and window branches get no gradient). "dense_selection": all three gated branches, with the
+    # selection branch reading every allowed key; only the block choice switches on after the warmup.
+    dense_warmup_mode: str = "dense"
     # NSA layers build their [Q, K] and [Q, C] logits for this many queries at a time, under remat, to bound
     # activation memory; None builds them for the whole sequence at once. The output is the same either way.
     attention_query_chunk: int | None = None
@@ -121,6 +125,8 @@ class GrugModelConfig:
             )
         if self.dense_warmup_steps < 0:
             raise ValueError(f"dense_warmup_steps must be non-negative, got {self.dense_warmup_steps}")
+        if self.dense_warmup_mode not in ("dense", "dense_selection"):
+            raise ValueError(f"dense_warmup_mode must be 'dense' or 'dense_selection', got {self.dense_warmup_mode!r}")
         if self.attention_query_chunk is not None and self.attention_query_chunk <= 0:
             raise ValueError(f"attention_query_chunk must be positive, got {self.attention_query_chunk}")
         if self.select_local_blocks <= 0:
@@ -243,7 +249,7 @@ class CausalSelfAttention(eqx.Module):
         if rope is not None:
             q_rope, k_slc_rope = apply_rotary_embedding(q, k_slc, seq_len=seq_len, head_dim=head_dim, rope=rope)
 
-        def sparse() -> jax.Array:
+        def sparse(dense_selection: bool = False) -> jax.Array:
             assert self.cmp_pool_k is not None and self.cmp_pool_v is not None and self.w_gate is not None
             assert self.cmp_proj_k is not None and self.cmp_proj_v is not None
             if cfg.shared_kv_branches:
@@ -286,11 +292,14 @@ class CausalSelfAttention(eqx.Module):
                 select_local_blocks=cfg.select_local_blocks,
                 window=cfg.window,
                 query_chunk=cfg.attention_query_chunk,
+                dense_selection=dense_selection,
             )
 
-        attn_out = dense_warmup_switch(
-            dense_attention, lambda: pin_like(attention(q_rope, k_slc_rope, v_slc, mask), q), sparse
-        )
+        if cfg.dense_warmup_mode == "dense_selection":
+            warm = lambda: sparse(dense_selection=True)  # noqa: E731
+        else:
+            warm = lambda: pin_like(attention(q_rope, k_slc_rope, v_slc, mask), q)  # noqa: E731
+        attn_out = dense_warmup_switch(dense_attention, warm, sparse)
         attn_out = rearrange(attn_out, "... n d -> ... (n d)")
         return jnp.einsum("bsh,hd->bsd", attn_out, self.w_o, out_sharding=Pbatch)
 
@@ -537,6 +546,7 @@ def _nsa_attention_math(
     select_local_blocks: int,
     window: int,
     query_chunk: int | None,
+    dense_selection: bool = False,
 ) -> Float[Array, "B Q Hq D"]:
     batch, seq_len, num_q_heads, head_dim = q.shape
     num_kv_heads = k_slc.shape[2]
@@ -561,6 +571,8 @@ def _nsa_attention_math(
             query_positions=positions[0],
         )
         selected_keys = jnp.repeat(selected, select_block, axis=-1)[..., :seq_len]
+        if dense_selection:
+            selected_keys = jnp.ones_like(selected_keys)
         out_slc, _ = _masked_attention(q_grouped, k_slc, v_slc, jnp.logical_and(allowed[:, None], selected_keys))
 
         distance = positions[0][:, None] - jnp.arange(seq_len)[None, :]
@@ -593,6 +605,7 @@ def nsa_attention(
     select_local_blocks: int,
     window: int,
     query_chunk: int | None = None,
+    dense_selection: bool = False,
 ) -> Float[Array, "B Q Hq D"]:
     """Native Sparse Attention: `sum_c gates[..., c] * Attn_c` over the compression, selection and window branches.
 
@@ -612,6 +625,7 @@ def nsa_attention(
         select_local_blocks=select_local_blocks,
         window=window,
         query_chunk=query_chunk,
+        dense_selection=dense_selection,
     )
     out_sharding = named_sharding_of(q)
     if out_sharding is None:
